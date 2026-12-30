@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FileUp,
   MapPin,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ interface RecallListScreenProps {
   driftRows: DriftRow[];
   onMergeCleanEntries: (entries: LedgerEntry[], newDrift: DriftRow[]) => void;
   onResolveDriftRow: (id: string, action: 'approve' | 'reject') => void;
+  onSyncLiveCdsco?: () => Promise<string>;
 }
 
 export const RecallListScreen: React.FC<RecallListScreenProps> = ({
@@ -27,6 +29,7 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
   driftRows,
   onMergeCleanEntries,
   onResolveDriftRow,
+  onSyncLiveCdsco,
 }) => {
   const [tab, setTab] = useState<'list' | 'import' | 'map'>('list');
   const [search, setSearch] = useState('');
@@ -40,6 +43,8 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
 
   // State Map
   const [selectedState, setSelectedState] = useState('Himachal Pradesh');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMsg, setSyncMsg] = useState('');
 
   const statesInLedger = useMemo(
     () => ['All', ...Array.from(new Set(ledger.map((e) => e.state))).sort()],
@@ -168,16 +173,43 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
             NSQ PDF or CSV, and check which states actually reported data.
           </p>
         </div>
-        <a
-          href="https://cdscoonline.gov.in/CDSCO/viewPublicNSQDrug"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="btn btn-sm"
-          style={{ textDecoration: 'none' }}
-        >
-          <ExternalLink size={14} /> Official CDSCO NSQ Portal
-        </a>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {onSyncLiveCdsco && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={syncBusy}
+              onClick={async () => {
+                setSyncBusy(true);
+                setSyncMsg('Syncing live CDSCO NSQ & Spurious lists…');
+                try {
+                  const msg = await onSyncLiveCdsco();
+                  setSyncMsg(msg);
+                } finally {
+                  setSyncBusy(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} /> {syncBusy ? 'Syncing…' : 'Sync Live CDSCO Feed'}
+            </button>
+          )}
+          <a
+            href="https://cdscoonline.gov.in/CDSCO/viewPublicNSQDrug"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-sm"
+            style={{ textDecoration: 'none' }}
+          >
+            <ExternalLink size={14} /> Official CDSCO NSQ Portal
+          </a>
+        </div>
       </div>
+
+      {syncMsg && (
+        <div className="panel-muted font-mono" style={{ marginBottom: '14px', padding: '10px 12px', fontSize: '12.5px', color: 'var(--teal)' }}>
+          {syncMsg}
+        </div>
+      )}
 
       <div className="segmented" style={{ marginBottom: '18px' }}>
         <button type="button" className={tab === 'list' ? 'is-selected' : ''} onClick={() => setTab('list')}>

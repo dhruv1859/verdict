@@ -255,7 +255,8 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
               {caregiverTips.map((tip) => (
                 <div key={tip.id} className="panel-muted">
                   <div className="font-mono" style={{ fontSize: '11.5px', color: 'var(--teal)' }}>
-                    {tip.timestamp.slice(0, 16).replace('T', ' ')} · {tip.district} · {tip.severity.toUpperCase()}
+                    {tip.timestamp.slice(0, 16).replace('T', ' ')} · {tip.district} · {tip.severity.toUpperCase()} ·{' '}
+                    <strong>{tip.syncStatus === 'synced' ? 'SYNCED TO SERVER' : 'QUEUED OFFLINE'}</strong>
                   </div>
                   <div style={{ fontWeight: 600 }}>
                     {tip.product} ({tip.batchRaw})

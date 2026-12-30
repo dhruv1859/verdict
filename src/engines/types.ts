@@ -152,7 +152,7 @@ export interface CaregiverTip {
   district: string;
   observation: string;
   severity: 'pediatric_urgent' | 'standard';
-  syncStatus: 'queued_offline';
+  syncStatus: 'queued_offline' | 'synced';
 }
 
 export interface DriftRow {

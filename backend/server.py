@@ -1,36 +1,66 @@
-"""Local offline FastAPI backend for Last-Mile Recall (FH-2).
+"""Production-hardened local & server FastAPI backend for Last-Mile Recall (FH-2).
 
-Implements Slide 5's architecture:
-  1. RapidOCR (PaddleOCR PP-OCRv4 ONNX models) + OpenCV Barcode/QR detection with tight-crop upscaling.
-  2. pdfplumber tabular extraction for monthly CDSCO / State NSQ PDFs.
+Addresses all 5 chemist deployment requirements:
+  1. Live automated CDSCO NSQ/Spurious sync + SQLite storage + Ed25519 signed bundles.
+  2. Single-origin static PWA serving (serves built `dist/` alongside `/api/*` behind HTTPS).
+  3. Fast non-blocking RapidOCR (`<= 960px` resize, asyncio threadpool) + 10/20 MB limits + IP rate limiting.
+  4. OpenCV Barcode/QR detection + 3x tight-crop upscaling.
+  5. Real SQLite persistence for Quarantine Reports and Caregiver Tips.
 """
 from __future__ import annotations
 
+import asyncio
 import io
+import os
 import re
 import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 import pdfplumber
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from rapidocr_onnxruntime import RapidOCR
 
-app = FastAPI(title="Last-Mile Recall Local Engine", version="1.0.0")
+from backend.sync_cdsco import (
+    ensure_db,
+    fetch_and_sync_cdsco,
+    load_latest_bundle_from_db,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DIST_DIR = BASE_DIR.parent / "dist"
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_PDF_BYTES = 20 * 1024 * 1024
+RATE_LIMIT_PER_MIN = int(os.getenv("LMR_RATE_LIMIT_PER_MIN", "60"))
+
+allowed_origins_env = os.getenv("LMR_ALLOWED_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_env.split(",") if o.strip()] or ["*"]
+
+app = FastAPI(title="Last-Mile Recall Engine", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Initialize once at startup so subsequent scans take < 1-2s completely offline
 _ocr_engine = RapidOCR()
 _barcode_detector = cv2.barcode.BarcodeDetector()
 _qr_detector = cv2.QRCodeDetector()
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+# Initialize SQLite tables on startup
+ensure_db().close()
 
 KNOWN_DRUGS = [
     "PARACETAMOL",
@@ -68,6 +98,17 @@ BOILERPLATE_RE = re.compile(
 )
 
 
+def _enforce_rate_limit(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    q = _rate_buckets[ip]
+    while q and now - q[0] > 60.0:
+        q.popleft()
+    if len(q) >= RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Please wait a few seconds.")
+    q.append(now)
+
+
 def _poly_to_norm_bbox(poly: list[list[float]], w: int, h: int) -> dict[str, float]:
     xs = [float(p[0]) for p in poly]
     ys = [float(p[1]) for p in poly]
@@ -89,7 +130,6 @@ def _detect_barcodes(img: np.ndarray) -> tuple[str | None, str | None, list[dict
     decoded_text: str | None = None
     decoded_type: str | None = None
 
-    # 1. QR Code check
     try:
         q_ok, q_infos, q_pts, _ = _qr_detector.detectAndDecodeMulti(img)
         if q_ok and q_infos:
@@ -113,7 +153,6 @@ def _detect_barcodes(img: np.ndarray) -> tuple[str | None, str | None, list[dict
     except Exception:
         pass
 
-    # 2. 1D Barcode check (full image + upscaled detected ROI crop fallback)
     try:
         ok, infos, types, pts = _barcode_detector.detectAndDecodeWithType(img)
         if pts is not None:
@@ -123,7 +162,6 @@ def _detect_barcodes(img: np.ndarray) -> tuple[str | None, str | None, list[dict
                 info = infos[idx] if idx < len(infos) else ""
                 btype = types[idx] if idx < len(types) else "BARCODE"
 
-                # If OpenCV located the barcode box but couldn't decode at 1x, crop & upscale 3x!
                 if not info:
                     xs = [int(p[0]) for p in poly]
                     ys = [int(p[1]) for p in poly]
@@ -201,7 +239,6 @@ def _parse_ocr_lines(
             }
         )
 
-    # 1. NDC, GTIN, Serial, Batch, Expiry, Mfg, Maker line-by-line
     for idx, item in enumerate(lines_clean):
         txt = item["text"]
         compact = txt.replace(" ", "")
@@ -271,13 +308,16 @@ def _parse_ocr_lines(
 
     if not maker:
         for item in lines_clean:
-            if re.search(r"\b(labs?\s*limited|laboratories|pharmaceuticals?|antibiotics|llc|inc\.|biologics)\b", item["text"], re.I):
+            if re.search(
+                r"\b(labs?\s*limited|laboratories|pharmaceuticals?|antibiotics|llc|inc\.|biologics)\b",
+                item["text"],
+                re.I,
+            ):
                 if len(item["text"]) <= 64 and not BOILERPLATE_RE.search(item["text"]):
                     maker = item["text"]
                     add_region("maker", "Manufacturer", maker, item)
                     break
 
-    # 2. Smart Product Name detection + bounding box
     best_score = -1
     best_item: dict[str, Any] | None = None
     for item in lines_clean:
@@ -307,7 +347,6 @@ def _parse_ocr_lines(
 
     if best_item:
         product = best_item["text"][:64]
-        # Append dosage if strength is on an adjacent line (e.g., AMOXICILLIN / CAPSULES, USP / 250 mg)
         if not re.search(r"\d+\s*(mg|mcg|g|ml|%)", product, re.I):
             for item in lines_clean:
                 if re.match(r"^\d+(?:\.\d+)?\s*(mg|mcg|g|ml)$", item["text"].replace(" ", ""), re.I):
@@ -332,38 +371,30 @@ def _parse_ocr_lines(
     }
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "ocrEngine": "RapidOCR (PaddleOCR PP-OCRv4 ONNX)",
-        "pdfEngine": "pdfplumber",
-        "barcodeEngine": "OpenCV BarcodeDetector + QRCodeDetector",
-    }
-
-
-@app.post("/api/ocr")
-async def scan_image(file: UploadFile = File(...)) -> dict[str, Any]:
+def _run_ocr_sync(raw_bytes: bytes) -> dict[str, Any]:
     t0 = time.perf_counter()
-    raw_bytes = await file.read()
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise HTTPException(status_code=400, detail="Invalid image file.")
 
-    h, w = img.shape[:2]
+    # Barcode detection on original crisp frame
     barcode_text, barcode_format, bar_regions = _detect_barcodes(img)
 
-    # Upscale only very small photos (< 500px) so latency stays fast
+    # Cap max dimension to 960px for fast 1.5-3.5s CPU inference on mobile uploads
+    h, w = img.shape[:2]
+    max_side = max(h, w)
     ocr_img = img
-    if w < 500:
+    if max_side > 960:
+        scale = 960.0 / max_side
+        ocr_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    elif w < 420:
         ocr_img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
     oh, ow = ocr_img.shape[:2]
 
     ocr_res, _ = _ocr_engine(ocr_img)
     parsed = _parse_ocr_lines(ocr_res or [], ow, oh)
 
-    # Merge barcode regions + OCR component regions
     merged_regions = list(bar_regions)
     for reg in parsed["regions"]:
         if reg["kind"] == "barcode" and bar_regions:
@@ -371,8 +402,11 @@ async def scan_image(file: UploadFile = File(...)) -> dict[str, Any]:
         merged_regions.append(reg)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000)
-
-    numeric_gtin = parsed["parsedGtin"] if parsed["parsedGtin"] and re.match(r"^\d{8,14}$", parsed["parsedGtin"]) else None
+    numeric_gtin = (
+        parsed["parsedGtin"]
+        if parsed["parsedGtin"] and re.match(r"^\d{8,14}$", parsed["parsedGtin"])
+        else None
+    )
 
     return {
         "engine": "PaddleOCR (RapidOCR ONNX)",
@@ -393,16 +427,9 @@ async def scan_image(file: UploadFile = File(...)) -> dict[str, Any]:
     }
 
 
-@app.post("/api/parse-pdf")
-async def parse_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw_bytes = await file.read()
-    if not raw_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
-
+def _parse_pdf_sync(raw_bytes: bytes) -> dict[str, Any]:
     rows_text: list[str] = []
-    pages_scanned = 0
     tables_found = 0
-
     with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
         pages_scanned = len(pdf.pages)
         for page in pdf.pages:
@@ -419,10 +446,164 @@ async def parse_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
                 for line in txt.splitlines():
                     if line.strip():
                         rows_text.append(line.strip())
-
     return {
         "engine": "pdfplumber",
         "pagesScanned": pages_scanned,
         "tablesFound": tables_found,
         "rawExtractedText": "\n".join(rows_text),
     }
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    bundle = load_latest_bundle_from_db()
+    return {
+        "ok": True,
+        "ocrEngine": "RapidOCR (PaddleOCR PP-OCRv4 ONNX)",
+        "pdfEngine": "pdfplumber",
+        "barcodeEngine": "OpenCV BarcodeDetector + QRCodeDetector",
+        "ledgerCount": len(bundle["entries"]) if bundle else 0,
+        "latestBundleId": bundle["manifest"]["bundleId"] if bundle else None,
+    }
+
+
+@app.post("/api/ocr")
+async def scan_image(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _enforce_rate_limit(request)
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds 10 MB limit.")
+    return await asyncio.to_thread(_run_ocr_sync, raw_bytes)
+
+
+@app.post("/api/parse-pdf")
+async def parse_pdf(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _enforce_rate_limit(request)
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_PDF_BYTES:
+        raise HTTPException(status_code=413, detail="PDF exceeds 20 MB limit.")
+    if not raw_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    return await asyncio.to_thread(_parse_pdf_sync, raw_bytes)
+
+
+@app.get("/api/ledger/latest")
+def get_latest_ledger() -> dict[str, Any]:
+    bundle = load_latest_bundle_from_db()
+    if not bundle:
+        raise HTTPException(status_code=404, detail="No synced CDSCO ledger available yet.")
+    return bundle
+
+
+@app.post("/api/ledger/sync")
+async def sync_cdsco_now(request: Request) -> dict[str, Any]:
+    _enforce_rate_limit(request)
+    try:
+        summary = await asyncio.to_thread(fetch_and_sync_cdsco)
+        bundle = load_latest_bundle_from_db()
+        return {"status": "synced", **summary, "bundle": bundle}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"CDSCO upstream sync failed: {exc}") from exc
+
+
+class QuarantinePayload(BaseModel):
+    id: str
+    batchRaw: str
+    product: str
+    verdict: str
+    failedTest: str
+    qtyHeld: int = 1
+    source: str = "scan"
+    status: str = "set_aside"
+    inspectorRef: str = ""
+    notes: str = ""
+    timestamp: str | None = None
+
+
+class CaregiverTipPayload(BaseModel):
+    id: str
+    batchRaw: str
+    product: str
+    district: str
+    observation: str
+    severity: str = "standard"
+    timestamp: str | None = None
+
+
+@app.post("/api/reports/quarantine")
+def save_quarantine_report(payload: QuarantinePayload) -> dict[str, Any]:
+    conn = ensure_db()
+    ts = payload.timestamp or datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO quarantine_reports
+        (id, batch_raw, product, verdict, failed_test, qty_held, source, status, inspector_ref, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            payload.id,
+            payload.batchRaw,
+            payload.product,
+            payload.verdict,
+            payload.failedTest,
+            payload.qtyHeld,
+            payload.source,
+            payload.status,
+            payload.inspectorRef,
+            payload.notes,
+            ts,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": payload.id, "syncedAt": ts}
+
+
+@app.post("/api/reports/caregiver-tip")
+def save_caregiver_tip(payload: CaregiverTipPayload) -> dict[str, Any]:
+    conn = ensure_db()
+    ts = payload.timestamp or datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO caregiver_tips
+        (id, batch_raw, product, district, observation, severity, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            payload.id,
+            payload.batchRaw,
+            payload.product,
+            payload.district,
+            payload.observation,
+            payload.severity,
+            ts,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": payload.id, "syncedAt": ts}
+
+
+@app.get("/api/reports/summary")
+def get_reports_summary() -> dict[str, Any]:
+    conn = ensure_db()
+    q_cnt = conn.execute("SELECT COUNT(*) FROM quarantine_reports").fetchone()[0]
+    t_cnt = conn.execute("SELECT COUNT(*) FROM caregiver_tips").fetchone()[0]
+    conn.close()
+    return {"quarantineCount": q_cnt, "caregiverTipCount": t_cnt}
+
+
+# Serve built PWA static assets & SPA fallback in single-origin production deployments
+if DIST_DIR.exists():
+    assets_dir = DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str) -> FileResponse:
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API route not found.")
+        candidate = (DIST_DIR / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(DIST_DIR.resolve())):
+            return FileResponse(str(candidate))
+        return FileResponse(str(DIST_DIR / "index.html"))

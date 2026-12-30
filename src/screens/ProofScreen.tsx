@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, Play, RotateCcw, Timer } from 'lucide-react';
 import { VerdictBadge } from '../components/VerdictBadge';
-import { RAW_MESSY_PDF_SAMPLE } from '../data/ledgerSeed';
+import { RAW_MESSY_PDF_SAMPLE, SEED_LEDGER_ENTRIES } from '../data/ledgerSeed';
 import { processBlisterCanvas } from '../engines/canvasOptical';
 import { ingestTabularAlerts } from '../engines/dateNormalizer';
 import { matchAgainstLedger } from '../engines/fuzzyMatcher';
@@ -79,11 +79,16 @@ export const ProofScreen: React.FC<ProofScreenProps> = ({ ledger, coverage, rece
     return () => window.clearInterval(t);
   }, [manualRunning]);
 
+  const demoLedger = React.useMemo(() => {
+    const existing = new Set(ledger.map((e) => e.batchCanonical));
+    return [...ledger, ...SEED_LEDGER_ENTRIES.filter((s) => !existing.has(s.batchCanonical))];
+  }, [ledger]);
+
   const runFivePackDemo = () => {
     const out = FIVE_PACK_DEMO.map((p) => {
       const res = matchAgainstLedger(
         { batch: p.batch, product: p.product, expiry: p.expiry, ocrConfidence: p.ocrConfidence },
-        ledger,
+        demoLedger,
         coverage
       );
       return {
@@ -110,14 +115,14 @@ export const ProofScreen: React.FC<ProofScreenProps> = ({ ledger, coverage, rece
             expiry: sample.exp,
             ocrConfidence: sample.ocrConfidence,
           },
-          ledger,
+          demoLedger,
           coverage
         );
       } else {
         const sample = FIVE_PACK_DEMO[i % FIVE_PACK_DEMO.length];
         matchAgainstLedger(
           { batch: sample.batch, product: sample.product, expiry: sample.expiry, ocrConfidence: sample.ocrConfidence },
-          ledger,
+          demoLedger,
           coverage
         );
       }
@@ -158,7 +163,7 @@ export const ProofScreen: React.FC<ProofScreenProps> = ({ ledger, coverage, rece
           expiry: pack.exp,
           ocrConfidence: pack.ocrConfidence,
         },
-        ledger,
+        demoLedger,
         coverage
       );
       const ok = res.verdict === pack.expectedVerdict;

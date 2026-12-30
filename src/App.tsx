@@ -15,6 +15,7 @@ import {
   SEED_QUARANTINE_LOG,
   SEED_STOCK_ITEMS,
 } from './data/ledgerSeed';
+import { verifyDeltaManifest } from './engines/cryptoSync';
 import { cleanMakerName, parseMessyPdfDate, toBatchCanonical, toBatchSkeleton } from './engines/dateNormalizer';
 import { loadStoreValue, saveStoreValue } from './engines/storage';
 import {
@@ -67,7 +68,7 @@ export function App() {
       .catch(() => setBackendReady(false));
   }, []);
 
-  // Hydrate persisted IndexedDB / localStorage stores on mount
+  // Hydrate persisted IndexedDB / localStorage stores on mount, then pull verified live/snapshot CDSCO bundle
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -89,6 +90,24 @@ export function App() {
       setDriftRows(savedDrift);
       setCaregiverTips(savedTips);
       setHighContrast(savedContrast);
+
+      // Auto-hydrate latest signed CDSCO bundle from server (or precached local snapshot) if newer
+      try {
+        const res = await fetch('/api/ledger/latest').catch(() => null);
+        const fallback = res && res.ok ? res : await fetch('/datasets/cdsco/live_cdsco_snapshot.json');
+        if (fallback.ok) {
+          const bundle = (await fallback.json()) as { manifest?: DeltaManifest; entries?: LedgerEntry[] };
+          if (bundle.manifest && Array.isArray(bundle.entries) && bundle.entries.length > 0) {
+            const check = await verifyDeltaManifest(bundle.manifest, bundle.entries);
+            if (check.valid && mounted && bundle.manifest.bundleId !== savedManifest.bundleId) {
+              setLedger(bundle.entries);
+              setManifest({ ...bundle.manifest, verified: true });
+            }
+          }
+        }
+      } catch {
+        /* stay on persisted local store */
+      }
     })();
     return () => {
       mounted = false;
@@ -125,25 +144,39 @@ export function App() {
   }, [caregiverTips]);
 
   const handleAddQuarantine = useCallback((rec: Omit<QuarantineRecord, 'id' | 'timestamp'>) => {
-    setQuarantineLogs((prev) => [
-      {
-        ...rec,
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
+    const item: QuarantineRecord = {
+      ...rec,
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+    };
+    setQuarantineLogs((prev) => [item, ...prev]);
+    if (navigator.onLine) {
+      fetch('/api/reports/quarantine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(item),
+      }).catch(() => undefined);
+    }
   }, []);
 
   const handleCommitBatchQuarantine = useCallback(
     (items: Array<Omit<QuarantineRecord, 'id' | 'timestamp'>>) => {
       const now = new Date().toISOString();
-      const created = items.map((item, idx) => ({
+      const created: QuarantineRecord[] = items.map((item, idx) => ({
         ...item,
         id: `q-${Date.now()}-${idx}`,
         timestamp: now,
       }));
       setQuarantineLogs((prev) => [...created, ...prev]);
+      if (navigator.onLine) {
+        created.forEach((item) => {
+          fetch('/api/reports/quarantine', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(item),
+          }).catch(() => undefined);
+        });
+      }
     },
     []
   );
@@ -159,18 +192,75 @@ export function App() {
 
   const handleAddCaregiverTip = useCallback(
     (tip: Omit<CaregiverTip, 'id' | 'timestamp' | 'syncStatus'>) => {
-      setCaregiverTips((prev) => [
-        {
-          ...tip,
-          id: `tip-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          syncStatus: 'queued_offline',
-        },
-        ...prev,
-      ]);
+      const created: CaregiverTip = {
+        ...tip,
+        id: `tip-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        syncStatus: 'queued_offline',
+      };
+      setCaregiverTips((prev) => [created, ...prev]);
+      if (navigator.onLine) {
+        fetch('/api/reports/caregiver-tip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(created),
+        })
+          .then((r) => {
+            if (r.ok) {
+              setCaregiverTips((prev) =>
+                prev.map((t) => (t.id === created.id ? { ...t, syncStatus: 'synced' } : t))
+              );
+            }
+          })
+          .catch(() => undefined);
+      }
     },
     []
   );
+
+  // Flush offline queued Caregiver Tips whenever connectivity returns
+  useEffect(() => {
+    if (!isOnline) return;
+    const queued = caregiverTips.filter((t) => t.syncStatus === 'queued_offline');
+    if (queued.length === 0) return;
+    queued.forEach((tip) => {
+      fetch('/api/reports/caregiver-tip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(tip),
+      })
+        .then((r) => {
+          if (r.ok) {
+            setCaregiverTips((prev) =>
+              prev.map((t) => (t.id === tip.id ? { ...t, syncStatus: 'synced' } : t))
+            );
+          }
+        })
+        .catch(() => undefined);
+    });
+  }, [isOnline, caregiverTips]);
+
+  const handleSyncLiveCdsco = useCallback(async (): Promise<string> => {
+    try {
+      const res = await fetch('/api/ledger/sync', { method: 'POST' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        syncedEntries: number;
+        month: string;
+        bundle?: { manifest: DeltaManifest; entries: LedgerEntry[] };
+      };
+      if (data.bundle?.manifest && data.bundle?.entries) {
+        const check = await verifyDeltaManifest(data.bundle.manifest, data.bundle.entries);
+        if (!check.valid) return `Sync rejected: ${check.reason}`;
+        setLedger(data.bundle.entries);
+        setManifest({ ...data.bundle.manifest, verified: true });
+        return `Synced & Ed25519-verified ${data.syncedEntries} live CDSCO batches (${data.month}).`;
+      }
+      return `Synced ${data.syncedEntries} live CDSCO batches.`;
+    } catch {
+      return 'Live CDSCO sync requires the Python backend server online.';
+    }
+  }, []);
 
   const handleRecordLatency = useCallback((ms: number) => {
     setRecentLatencies((prev) => [...prev.slice(-19), ms]);
@@ -335,6 +425,7 @@ export function App() {
               driftRows={driftRows}
               onMergeCleanEntries={handleMergeCleanEntries}
               onResolveDriftRow={handleResolveDriftRow}
+              onSyncLiveCdsco={handleSyncLiveCdsco}
             />
           )}
 

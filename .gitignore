@@ -11,6 +11,9 @@ __pycache__/
 .venv/
 venv/
 env/
+backend/recall.db
+backend/keys/
+*.pem
 
 # OCR runtime artifacts & temp files
 eng.traineddata

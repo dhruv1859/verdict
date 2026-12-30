@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import liveSnapshot from '../../public/datasets/cdsco/live_cdsco_snapshot.json';
 import { RAW_MESSY_PDF_SAMPLE, SEED_COVERAGE, SEED_LEDGER_ENTRIES } from '../data/ledgerSeed';
 import { createSignedDeltaManifest, decodeSmsDigest, encodeSmsDigest, verifyDeltaManifest } from './cryptoSync';
+import type { DeltaManifest, LedgerEntry } from './types';
 import { ingestTabularAlerts, parseMessyPdfDate, toBatchCanonical, toBatchSkeleton } from './dateNormalizer';
 import { matchAgainstLedger } from './fuzzyMatcher';
 import { parseGs1AndCompare, validateGtinCheckDigit } from './gs1Parser';
@@ -130,5 +132,14 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(parsed.parsedProduct).toContain('500 mg');
     expect(parsed.parsedMaker).toBe('AUSTRO LABS LIMITED');
     expect(parsed.parsedGtin).toBe('8906049912329');
+  });
+
+  it('verifies Python-signed live CDSCO Ed25519 snapshot bundle via Web Crypto', async () => {
+    expect(liveSnapshot.entries.length).toBeGreaterThan(200);
+    const check = await verifyDeltaManifest(
+      liveSnapshot.manifest as DeltaManifest,
+      liveSnapshot.entries as LedgerEntry[]
+    );
+    expect(check.valid).toBe(true);
   });
 });

@@ -6,6 +6,7 @@ import {
   CameraOff,
   CheckCircle2,
   ClipboardCheck,
+  Flashlight,
   Globe,
   HeartHandshake,
   KeyRound,
@@ -117,6 +118,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
   const [hasImageLoaded, setHasImageLoaded] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [suppressGlare, setSuppressGlare] = useState(true);
   const [thickenDots, setThickenDots] = useState(false);
@@ -179,6 +182,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       sweepVideoRef.current.srcObject = null;
     }
     setCameraActive(false);
+    setTorchSupported(false);
+    setTorchOn(false);
     setSweepCamActive(false);
   };
 
@@ -668,6 +673,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         audio: false,
       });
       setCameraActive(true);
+      const track = stream.getVideoTracks()[0];
+      const caps = (track?.getCapabilities?.() ?? {}) as { torch?: boolean };
+      setTorchSupported(Boolean(caps.torch));
+      setTorchOn(false);
       setTimeout(async () => {
         if (!videoRef.current) return;
         videoRef.current.srcObject = stream;
@@ -698,6 +707,19 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       }, 60);
     } catch {
       setCameraError('Could not open camera (permission denied or no camera attached). You can upload a photo instead.');
+    }
+  };
+
+  const toggleTorch = async () => {
+    const stream = videoRef.current?.srcObject as MediaStream | null;
+    const track = stream?.getVideoTracks()?.[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next } as MediaTrackConstraintSet] });
+      setTorchOn(next);
+    } catch {
+      setTorchSupported(false);
     }
   };
 
@@ -983,12 +1005,40 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
               {cameraActive && (
                 <div style={{ marginBottom: '12px' }}>
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    style={{ width: '100%', maxHeight: '260px', objectFit: 'cover', borderRadius: '6px', background: '#102125' }}
-                  />
+                  <div style={{ position: 'relative', width: '100%' }}>
+                    <video
+                      ref={videoRef}
+                      playsInline
+                      muted
+                      style={{ width: '100%', maxHeight: '280px', objectFit: 'cover', borderRadius: '6px', background: '#102125' }}
+                    />
+                    <div
+                      style={{
+                        position: 'absolute',
+                        inset: '18% 10%',
+                        border: '2px dashed rgba(255,255,255,0.85)',
+                        borderRadius: '6px',
+                        pointerEvents: 'none',
+                        display: 'flex',
+                        alignItems: 'flex-end',
+                        justifyContent: 'center',
+                        paddingBottom: '6px',
+                      }}
+                    >
+                      <span
+                        className="font-mono"
+                        style={{
+                          fontSize: '10.5px',
+                          background: 'rgba(8, 64, 75, 0.85)',
+                          color: '#fff',
+                          padding: '2px 7px',
+                          borderRadius: '3px',
+                        }}
+                      >
+                        Hold 12cm away · Align strip or barcode here
+                      </span>
+                    </div>
+                  </div>
                   <div style={{ display: 'flex', gap: '8px', marginTop: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <button
                       type="button"
@@ -999,8 +1049,17 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                       {ocrRunning ? <Loader2 size={15} /> : <ScanText size={15} />}
                       Snap &amp; Read Label (OCR)
                     </button>
+                    {torchSupported && (
+                      <button
+                        type="button"
+                        className={`btn btn-touch ${torchOn ? 'btn-primary' : ''}`}
+                        onClick={() => void toggleTorch()}
+                      >
+                        <Flashlight size={15} /> {torchOn ? 'Flash On' : 'Flash'}
+                      </button>
+                    )}
                     <span style={{ fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                      Barcodes &amp; QR codes scan automatically while camera is open.
+                      Barcodes &amp; QR scan automatically.
                     </span>
                   </div>
                 </div>

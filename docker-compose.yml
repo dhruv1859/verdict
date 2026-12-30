@@ -1,0 +1,33 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      - LMR_RATE_LIMIT_PER_MIN=60
+      - LMR_ALLOWED_ORIGINS=*
+    volumes:
+      - lmr_data:/app/backend/keys
+      - lmr_db:/app/backend
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+volumes:
+  lmr_data:
+  lmr_db:
+  caddy_data:
+  caddy_config:

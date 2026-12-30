@@ -1,0 +1,6 @@
+# Replace {$DOMAIN:localhost} with your real domain (e.g., recall.yourpharmacy.in) for automatic Let's Encrypt HTTPS.
+# On mobile phones, HTTPS is required for camera access (getUserMedia) and PWA installation.
+{$DOMAIN:localhost} {
+	encode gzip zstd
+	reverse_proxy app:8000
+}
