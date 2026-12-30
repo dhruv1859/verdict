@@ -1,0 +1,29 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dev-dist/
+*.tsbuildinfo
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# OCR runtime artifacts & temp files
+eng.traineddata
+*.traineddata
+tmp_*
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

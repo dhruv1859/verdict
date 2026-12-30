@@ -1,0 +1,126 @@
+[
+  {
+    "id": "syn-pack-01-clean-dotmatrix",
+    "filename": "pack_01_calcium_d3_dotmatrix_clean.png",
+    "title": "Calcium + Vitamin D3 (Dot-Matrix Clean)",
+    "product": "CALCIUM + VITAMIN D3 TAB IP",
+    "batchLabel": "MT-25D55",
+    "ocrSimulated": "MT-25D55",
+    "mfg": "APR-24",
+    "exp": "APR/2026",
+    "faults": [
+      "dot_matrix"
+    ],
+    "expectedVerdict": "MATCH",
+    "ocrConfidence": 0.94,
+    "notes": "Punched 5x7 dot-matrix ink on brushed aluminum blister strip.",
+    "imageUrl": "/datasets/synthetic-packs/pack_01_calcium_d3_dotmatrix_clean.png"
+  },
+  {
+    "id": "syn-pack-02-foil-glare",
+    "filename": "pack_02_calcium_d3_foil_glare.png",
+    "title": "Calcium + Vitamin D3 (Heavy Specular Glare)",
+    "product": "CALCIUM + VITAMIN D3 TAB IP",
+    "batchLabel": "MT-25D55",
+    "ocrSimulated": "MT-25D5S",
+    "mfg": "APR-24",
+    "exp": "04/2026",
+    "faults": [
+      "dot_matrix",
+      "glare"
+    ],
+    "expectedVerdict": "NEAR MATCH",
+    "ocrConfidence": 0.82,
+    "notes": "Tube-light specular reflection partially washes out trailing '5' into 'S'.",
+    "imageUrl": "/datasets/synthetic-packs/pack_02_calcium_d3_foil_glare.png"
+  },
+  {
+    "id": "syn-pack-03-motion-blur",
+    "filename": "pack_03_saline_motion_blur.png",
+    "title": "Normal Saline 0.9% (Motion Blur + Dot-Matrix)",
+    "product": "SODIUM CHLORIDE INJ 0.9%",
+    "batchLabel": "NS-24L08",
+    "ocrSimulated": "NS-24L0B",
+    "mfg": "11/2024",
+    "exp": "10/2026",
+    "faults": [
+      "dot_matrix",
+      "blur"
+    ],
+    "expectedVerdict": "NEAR MATCH",
+    "ocrConfidence": 0.73,
+    "notes": "Hand-shake blur turns '8' into 'B'; Laplacian sharpness gate triggers hold-steady hint.",
+    "imageUrl": "/datasets/synthetic-packs/pack_03_saline_motion_blur.png"
+  },
+  {
+    "id": "syn-pack-04-glare-blur-combo",
+    "filename": "pack_04_amox_pediatric_glare_blur.png",
+    "title": "Amoxycillin Pediatric Syrup (Glare + Blur)",
+    "product": "AMOXYCILLIN ORAL SUSP IP",
+    "batchLabel": "AMX-24B08",
+    "ocrSimulated": "AMX-24808",
+    "mfg": "FEB-24",
+    "exp": "JAN-26",
+    "faults": [
+      "dot_matrix",
+      "glare",
+      "blur"
+    ],
+    "expectedVerdict": "NEAR MATCH",
+    "ocrConfidence": 0.76,
+    "notes": "Combined glare + blur turns 'B' into '8' on high-priority pediatric suspension.",
+    "imageUrl": "/datasets/synthetic-packs/pack_04_amox_pediatric_glare_blur.png"
+  },
+  {
+    "id": "syn-pack-05-spurious-inverted",
+    "filename": "pack_05_cifdoz_spurious_inverted_date.png",
+    "title": "Cifdoz-500 (Spurious / Impossible Date Typo)",
+    "product": "CIFDOZ-500 CEFADROXIL IP",
+    "batchLabel": "CFZ-500-B19",
+    "ocrSimulated": "CFZ-500-B19",
+    "mfg": "JUL-27",
+    "exp": "JUN-26",
+    "faults": [
+      "dot_matrix"
+    ],
+    "expectedVerdict": "MATCH",
+    "ocrConfidence": 0.91,
+    "notes": "Real CDSCO anomaly case: Mfg JUL-27 chronologically after Exp JUN-26.",
+    "imageUrl": "/datasets/synthetic-packs/pack_05_cifdoz_spurious_inverted_date.png"
+  },
+  {
+    "id": "syn-pack-06-unlisted-sister",
+    "filename": "pack_06_calcium_unlisted_sister.png",
+    "title": "Calcium + D3 Sister Lot MT-25D91 (Unlisted)",
+    "product": "CALCIUM + VITAMIN D3 TAB IP",
+    "batchLabel": "MT-25D91",
+    "ocrSimulated": "MT-25D91",
+    "mfg": "APR-24",
+    "exp": "04/2026",
+    "faults": [
+      "dot_matrix",
+      "glare"
+    ],
+    "expectedVerdict": "NOT LISTED",
+    "ocrConfidence": 0.92,
+    "notes": "Unlisted lot inside active MT-25D55..D82 failure series; raises Sister-Batch Advisory.",
+    "imageUrl": "/datasets/synthetic-packs/pack_06_calcium_unlisted_sister.png"
+  },
+  {
+    "id": "syn-pack-07-unlisted-clean",
+    "filename": "pack_07_paracetamol_unlisted.png",
+    "title": "Paracetamol 500 mg (Clean Unlisted Control)",
+    "product": "PARACETAMOL TAB IP 500MG",
+    "batchLabel": "PCM-99Z12",
+    "ocrSimulated": "PCM-99Z12",
+    "mfg": "01/2025",
+    "exp": "12/2027",
+    "faults": [
+      "dot_matrix"
+    ],
+    "expectedVerdict": "NOT LISTED",
+    "ocrConfidence": 0.97,
+    "notes": "Unlisted control pack; displays 25 silent states honesty stamp.",
+    "imageUrl": "/datasets/synthetic-packs/pack_07_paracetamol_unlisted.png"
+  }
+]
