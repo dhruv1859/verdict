@@ -289,6 +289,13 @@ export const StockScreen: React.FC<StockScreenProps> = ({
             </tr>
           </thead>
           <tbody>
+            {sweptRows.length === 0 && (
+              <tr>
+                <td colSpan={5} style={{ textAlign: 'center', padding: '24px 14px', color: 'var(--ink-muted)' }}>
+                  No medicines in your shop stock yet. Add a batch above or import a wholesale invoice CSV/photo.
+                </td>
+              </tr>
+            )}
             {sweptRows.map(({ item, match, hasSister }) => {
               const reason = hasSister
                 ? match.sisterBatchAdvisories[0].message

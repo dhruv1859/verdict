@@ -65,7 +65,18 @@ npm run backend
 ```
 Starts FastAPI on `http://127.0.0.1:8000` (automatically proxied via `/api/*` from Vite).
 
-### 3. Tests & Production Build
+### 3. Production Deployment with HTTPS (Docker + Caddy)
+Mobile browsers require **HTTPS** for camera access (`getUserMedia`) and PWA installation:
+```bash
+DOMAIN=your-domain.com docker compose up -d --build
+```
+Optional backend environment variables:
+- `LMR_ADMIN_TOKEN`: Require `X-Admin-Token` header for `POST /api/ledger/sync`.
+- `LMR_AUTO_SYNC`: `true` (default) to refresh live CDSCO feeds automatically every `LMR_SYNC_INTERVAL_HOURS` (default `24`).
+- `LMR_ALLOWED_ORIGINS`: Comma-separated CORS origins.
+- `LMR_RATE_LIMIT_PER_MIN`: Per-IP request limit (default `60`).
+
+### 4. Tests & Production Build
 ```bash
 npm test
 npm run build

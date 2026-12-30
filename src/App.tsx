@@ -52,9 +52,9 @@ export function App() {
 
   const [ledger, setLedger] = useState<LedgerEntry[]>(SEED_LEDGER_ENTRIES);
   const [manifest, setManifest] = useState<DeltaManifest>(SEED_MANIFEST);
-  const [stock, setStock] = useState<StockItem[]>(SEED_STOCK_ITEMS);
-  const [quarantineLogs, setQuarantineLogs] = useState<QuarantineRecord[]>(SEED_QUARANTINE_LOG);
-  const [driftRows, setDriftRows] = useState<DriftRow[]>(SEED_DRIFT_ROWS);
+  const [stock, setStock] = useState<StockItem[]>([]);
+  const [quarantineLogs, setQuarantineLogs] = useState<QuarantineRecord[]>([]);
+  const [driftRows, setDriftRows] = useState<DriftRow[]>([]);
   const [caregiverTips, setCaregiverTips] = useState<CaregiverTip[]>([]);
   const [recentLatencies, setRecentLatencies] = useState<number[]>([1.4]);
   const [backendReady, setBackendReady] = useState(false);
@@ -76,9 +76,9 @@ export function App() {
         await Promise.all([
           loadStoreValue<LedgerEntry[]>('lmr_ledger_v2', SEED_LEDGER_ENTRIES),
           loadStoreValue<DeltaManifest>('lmr_manifest_v2', SEED_MANIFEST),
-          loadStoreValue<StockItem[]>('lmr_stock_v2', SEED_STOCK_ITEMS),
-          loadStoreValue<QuarantineRecord[]>('lmr_quarantine_v2', SEED_QUARANTINE_LOG),
-          loadStoreValue<DriftRow[]>('lmr_drift_v2', SEED_DRIFT_ROWS),
+          loadStoreValue<StockItem[]>('lmr_stock_v3', []),
+          loadStoreValue<QuarantineRecord[]>('lmr_quarantine_v3', []),
+          loadStoreValue<DriftRow[]>('lmr_drift_v3', []),
           loadStoreValue<CaregiverTip[]>('lmr_tips_v2', []),
           loadStoreValue<boolean>('lmr_high_contrast_v2', false),
         ]);
@@ -128,15 +128,15 @@ export function App() {
   }, [manifest]);
 
   useEffect(() => {
-    saveStoreValue('lmr_stock_v2', stock);
+    saveStoreValue('lmr_stock_v3', stock);
   }, [stock]);
 
   useEffect(() => {
-    saveStoreValue('lmr_quarantine_v2', quarantineLogs);
+    saveStoreValue('lmr_quarantine_v3', quarantineLogs);
   }, [quarantineLogs]);
 
   useEffect(() => {
-    saveStoreValue('lmr_drift_v2', driftRows);
+    saveStoreValue('lmr_drift_v3', driftRows);
   }, [driftRows]);
 
   useEffect(() => {
@@ -242,7 +242,13 @@ export function App() {
 
   const handleSyncLiveCdsco = useCallback(async (): Promise<string> => {
     try {
-      const res = await fetch('/api/ledger/sync', { method: 'POST' });
+      const adminToken = localStorage.getItem('lmr_admin_token') ?? '';
+      const headers: Record<string, string> = {};
+      if (adminToken) headers['X-Admin-Token'] = adminToken;
+      const res = await fetch('/api/ledger/sync', { method: 'POST', headers });
+      if (res.status === 401) {
+        return 'Admin sync token required. Set it under History & Settings → Offline Sync & Reset.';
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as {
         syncedEntries: number;
@@ -320,12 +326,31 @@ export function App() {
   }, []);
 
   const handleResetAllData = useCallback(() => {
-    setLedger(SEED_LEDGER_ENTRIES);
-    setManifest(SEED_MANIFEST);
+    setStock([]);
+    setQuarantineLogs([]);
+    setDriftRows([]);
+    setCaregiverTips([]);
+    fetch('/datasets/cdsco/live_cdsco_snapshot.json')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((b) => {
+        if (b?.manifest && Array.isArray(b?.entries)) {
+          setLedger(b.entries);
+          setManifest({ ...b.manifest, verified: true });
+        } else {
+          setLedger(SEED_LEDGER_ENTRIES);
+          setManifest(SEED_MANIFEST);
+        }
+      })
+      .catch(() => {
+        setLedger(SEED_LEDGER_ENTRIES);
+        setManifest(SEED_MANIFEST);
+      });
+  }, []);
+
+  const handleLoadDemoShopData = useCallback(() => {
     setStock(SEED_STOCK_ITEMS);
     setQuarantineLogs(SEED_QUARANTINE_LOG);
     setDriftRows(SEED_DRIFT_ROWS);
-    setCaregiverTips([]);
   }, []);
 
   const activeNavTitle = NAV_ITEMS.find((n) => n.id === screen)?.label ?? 'Scan Medicine';
@@ -387,6 +412,9 @@ export function App() {
             </div>
             {manifest.coverage.reportingStates.length} of {manifest.coverage.totalStatesUTs} states reported data in this
             snapshot ({manifest.coverage.silentStates.length} silent).
+            <div style={{ marginTop: '6px', fontSize: '11px', color: 'var(--ink-muted)' }}>
+              Decision-support aid referencing public CDSCO alerts; not an official CDSCO clearance.
+            </div>
           </div>
         </aside>
 
@@ -447,6 +475,7 @@ export function App() {
               onUpdateManifest={setManifest}
               onImportBundle={handleImportBundle}
               onResetAllData={handleResetAllData}
+              onLoadDemoData={handleLoadDemoShopData}
             />
           )}
         </main>

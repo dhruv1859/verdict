@@ -30,6 +30,7 @@ interface HistorySettingsScreenProps {
   onUpdateManifest: (m: DeltaManifest) => void;
   onImportBundle: (entries: LedgerEntry[], manifest: DeltaManifest) => void;
   onResetAllData: () => void;
+  onLoadDemoData?: () => void;
 }
 
 export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
@@ -41,6 +42,7 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
   onUpdateManifest,
   onImportBundle,
   onResetAllData,
+  onLoadDemoData,
 }) => {
   const [tab, setTab] = useState<'quarantine' | 'tips' | 'sync'>('quarantine');
   const [search, setSearch] = useState('');
@@ -52,6 +54,14 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
   const [bundleMsg, setBundleMsg] = useState('');
   const [geminiKeyInput, setGeminiKeyInput] = useState(() => getSavedGeminiKey());
   const [keySavedMsg, setKeySavedMsg] = useState('');
+  const [adminTokenInput, setAdminTokenInput] = useState(() => {
+    try {
+      return localStorage.getItem('lmr_admin_token') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [dataMsg, setDataMsg] = useState('');
 
   const filteredLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -332,13 +342,67 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
             </div>
 
             <div style={{ marginTop: '18px', paddingTop: '14px', borderTop: '1px solid var(--border)' }}>
-              <h3 style={{ fontSize: '0.95rem', marginBottom: '6px' }}>Reset Local App Data</h3>
-              <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                Restores the default recall list, stock items, and quarantine log if you want a clean slate.
+              <h3 style={{ fontSize: '0.95rem', marginBottom: '6px' }}>Admin Sync Token (Optional)</h3>
+              <p style={{ margin: '0 0 8px', fontSize: '12.5px', color: 'var(--ink-muted)' }}>
+                Required only if your deployed server protects <code>/api/ledger/sync</code> with <code>LMR_ADMIN_TOKEN</code>.
               </p>
-              <button type="button" className="btn btn-sm" onClick={onResetAllData}>
-                <RotateCcw size={14} /> Reset to Defaults
-              </button>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <input
+                  type="password"
+                  className="input font-mono"
+                  style={{ flex: '1 1 200px', minHeight: '36px' }}
+                  placeholder="Optional server admin token"
+                  value={adminTokenInput}
+                  onChange={(e) => setAdminTokenInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    try {
+                      if (adminTokenInput.trim()) localStorage.setItem('lmr_admin_token', adminTokenInput.trim());
+                      else localStorage.removeItem('lmr_admin_token');
+                      setDataMsg(adminTokenInput.trim() ? 'Admin sync token saved.' : 'Admin sync token cleared.');
+                    } catch {
+                      /* ignore */
+                    }
+                  }}
+                >
+                  Save Token
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginTop: '18px', paddingTop: '14px', borderTop: '1px solid var(--border)' }}>
+              <h3 style={{ fontSize: '0.95rem', marginBottom: '6px' }}>Shop Data Controls</h3>
+              <p style={{ margin: '0 0 10px', fontSize: '12.5px', color: 'var(--ink-muted)' }}>
+                Clear your local shop stock &amp; quarantine history, or load sample demo records for training.
+              </p>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    onResetAllData();
+                    setDataMsg('Cleared shop stock & history; restored latest CDSCO recall snapshot.');
+                  }}
+                >
+                  <RotateCcw size={14} /> Clear Shop Data
+                </button>
+                {onLoadDemoData && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onLoadDemoData();
+                      setDataMsg('Loaded sample shop stock & quarantine entries for training.');
+                    }}
+                  >
+                    Load Sample Shop Data
+                  </button>
+                )}
+              </div>
+              {dataMsg && <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--teal)' }}>{dataMsg}</div>}
             </div>
           </div>
 

@@ -1432,6 +1432,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   text and barcode locally, identify the medicine, and check both your offline recall database and live
                   online drug recall records.
                 </p>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--ink-muted)' }}>
+                  Note: Decision-support aid referencing public CDSCO alerts. Always inspect the physical foil seal,
+                  manufacturing licence, and printed batch number before dispensing.
+                </p>
               </div>
             ) : (
               <>

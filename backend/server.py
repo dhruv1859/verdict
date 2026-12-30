@@ -10,11 +10,13 @@ Addresses all 5 chemist deployment requirements:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import os
 import re
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,11 +24,11 @@ from typing import Any
 import cv2
 import numpy as np
 import pdfplumber
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from rapidocr_onnxruntime import RapidOCR
 
 from backend.sync_cdsco import (
@@ -41,11 +43,35 @@ DIST_DIR = BASE_DIR.parent / "dist"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_PDF_BYTES = 20 * 1024 * 1024
 RATE_LIMIT_PER_MIN = int(os.getenv("LMR_RATE_LIMIT_PER_MIN", "60"))
+ADMIN_TOKEN = os.getenv("LMR_ADMIN_TOKEN", "").strip()
+AUTO_SYNC_ENABLED = os.getenv("LMR_AUTO_SYNC", "true").lower() == "true"
+SYNC_INTERVAL_SECONDS = int(os.getenv("LMR_SYNC_INTERVAL_HOURS", "24")) * 3600
 
 allowed_origins_env = os.getenv("LMR_ALLOWED_ORIGINS", "*").strip()
 ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_env.split(",") if o.strip()] or ["*"]
 
-app = FastAPI(title="Last-Mile Recall Engine", version="2.0.0")
+
+async def _periodic_cdsco_sync() -> None:
+    while True:
+        await asyncio.sleep(SYNC_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(fetch_and_sync_cdsco)
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_db().close()
+    task = asyncio.create_task(_periodic_cdsco_sync()) if AUTO_SYNC_ENABLED else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+
+
+app = FastAPI(title="Last-Mile Recall Engine", version="2.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,9 +84,6 @@ _ocr_engine = RapidOCR()
 _barcode_detector = cv2.barcode.BarcodeDetector()
 _qr_detector = cv2.QRCodeDetector()
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
-
-# Initialize SQLite tables on startup
-ensure_db().close()
 
 KNOWN_DRUGS = [
     "PARACETAMOL",
@@ -91,7 +114,7 @@ KNOWN_DRUGS = [
 ]
 
 BOILERPLATE_RE = re.compile(
-    r"^(dispense|each|equivalent|usual|important|keep|store|see\s*accompanying|directed|controlled|made\s*in|rx\s*only|"
+    r"^(dispense|each|cach|capsule\s*contains|tablet\s*contains|equivalent|usual|important|keep|store|see\s*accompanying|directed|controlled|made\s*in|rx\s*only|"
     r"composition|dosage|warning|caution|manufactured|mfd|excipients|sch\.?\s*h|schedule|mfg\.?\s*lic|"
     r"registered|treatment|continue)",
     re.IGNORECASE,
@@ -381,12 +404,12 @@ def _run_ocr_sync(raw_bytes: bytes) -> dict[str, Any]:
     # Barcode detection on original crisp frame
     barcode_text, barcode_format, bar_regions = _detect_barcodes(img)
 
-    # Cap max dimension to 960px for fast 1.5-3.5s CPU inference on mobile uploads
+    # Cap max dimension to 800px for fast mobile OCR throughput
     h, w = img.shape[:2]
     max_side = max(h, w)
     ocr_img = img
-    if max_side > 960:
-        scale = 960.0 / max_side
+    if max_side > 800:
+        scale = 800.0 / max_side
         ocr_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
     elif w < 420:
         ocr_img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
@@ -496,8 +519,13 @@ def get_latest_ledger() -> dict[str, Any]:
 
 
 @app.post("/api/ledger/sync")
-async def sync_cdsco_now(request: Request) -> dict[str, Any]:
+async def sync_cdsco_now(
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
     _enforce_rate_limit(request)
+    if ADMIN_TOKEN and not hmac.compare_digest(x_admin_token or "", ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Valid X-Admin-Token required for manual sync.")
     try:
         summary = await asyncio.to_thread(fetch_and_sync_cdsco)
         bundle = load_latest_bundle_from_db()
@@ -507,31 +535,32 @@ async def sync_cdsco_now(request: Request) -> dict[str, Any]:
 
 
 class QuarantinePayload(BaseModel):
-    id: str
-    batchRaw: str
-    product: str
-    verdict: str
-    failedTest: str
-    qtyHeld: int = 1
-    source: str = "scan"
-    status: str = "set_aside"
-    inspectorRef: str = ""
-    notes: str = ""
+    id: str = Field(..., min_length=2, max_length=80)
+    batchRaw: str = Field(..., min_length=1, max_length=80)
+    product: str = Field(..., min_length=1, max_length=180)
+    verdict: str = Field(..., min_length=1, max_length=40)
+    failedTest: str = Field(..., min_length=1, max_length=400)
+    qtyHeld: int = Field(default=1, ge=1, le=100000)
+    source: str = Field(default="scan", max_length=32)
+    status: str = Field(default="set_aside", max_length=32)
+    inspectorRef: str = Field(default="", max_length=80)
+    notes: str = Field(default="", max_length=500)
     timestamp: str | None = None
 
 
 class CaregiverTipPayload(BaseModel):
-    id: str
-    batchRaw: str
-    product: str
-    district: str
-    observation: str
-    severity: str = "standard"
+    id: str = Field(..., min_length=2, max_length=80)
+    batchRaw: str = Field(..., min_length=1, max_length=80)
+    product: str = Field(..., min_length=1, max_length=180)
+    district: str = Field(..., min_length=1, max_length=100)
+    observation: str = Field(..., min_length=2, max_length=1000)
+    severity: str = Field(default="standard", max_length=32)
     timestamp: str | None = None
 
 
 @app.post("/api/reports/quarantine")
-def save_quarantine_report(payload: QuarantinePayload) -> dict[str, Any]:
+def save_quarantine_report(request: Request, payload: QuarantinePayload) -> dict[str, Any]:
+    _enforce_rate_limit(request)
     conn = ensure_db()
     ts = payload.timestamp or datetime.now(timezone.utc).isoformat()
     conn.execute(
@@ -560,7 +589,8 @@ def save_quarantine_report(payload: QuarantinePayload) -> dict[str, Any]:
 
 
 @app.post("/api/reports/caregiver-tip")
-def save_caregiver_tip(payload: CaregiverTipPayload) -> dict[str, Any]:
+def save_caregiver_tip(request: Request, payload: CaregiverTipPayload) -> dict[str, Any]:
+    _enforce_rate_limit(request)
     conn = ensure_db()
     ts = payload.timestamp or datetime.now(timezone.utc).isoformat()
     conn.execute(
