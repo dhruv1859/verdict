@@ -29,6 +29,7 @@ DB_PATH = BASE_DIR / "recall.db"
 KEYS_DIR = BASE_DIR / "keys"
 PRIVATE_KEY_PATH = KEYS_DIR / "ed25519_private.pem"
 SNAPSHOT_OUT_PATH = BASE_DIR.parent / "public" / "datasets" / "cdsco" / "live_cdsco_snapshot.json"
+DIST_SNAPSHOT_PATH = BASE_DIR.parent / "dist" / "datasets" / "cdsco" / "live_cdsco_snapshot.json"
 
 CDSCO_NSQ_URL = "https://cdscoonline.gov.in/CDSCO/publicNsqDrugTable"
 CDSCO_SPURIOUS_URL = "https://cdscoonline.gov.in/CDSCO/viewPublicSpuriousDrugData"
@@ -409,8 +410,9 @@ def load_latest_bundle_from_db() -> dict[str, Any] | None:
             "manifest": json.loads(m_row[0]),
             "entries": [json.loads(r[0]) for r in e_rows],
         }
-    if SNAPSHOT_OUT_PATH.exists():
-        return json.loads(SNAPSHOT_OUT_PATH.read_text(encoding="utf-8"))
+    for snap in (SNAPSHOT_OUT_PATH, DIST_SNAPSHOT_PATH):
+        if snap.exists():
+            return json.loads(snap.read_text(encoding="utf-8"))
     return None
 
 
