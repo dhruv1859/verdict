@@ -115,6 +115,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const procCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const zxingControlsRef = useRef<IScannerControls | null>(null);
+  const originalImageBlobRef = useRef<Blob | null>(null);
 
   const [hasImageLoaded, setHasImageLoaded] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
@@ -360,9 +361,11 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
     // 2A. Try Local Offline Python PaddleOCR (RapidOCR ONNX) + OpenCV BarcodeDetector first!
     try {
-      const blob = await new Promise<Blob | null>((resolve) =>
-        rawCanvasRef.current!.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-      );
+      const blob =
+        originalImageBlobRef.current ??
+        (await new Promise<Blob | null>((resolve) =>
+          rawCanvasRef.current!.toBlob((b) => resolve(b), 'image/jpeg', 0.96)
+        ));
       if (blob) {
         setOcrStatus('Reading label & barcodes with local PaddleOCR engine…');
         const fd = new FormData();
@@ -633,27 +636,52 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     setOpticalReport(report);
   }, [suppressGlare, thickenDots, hasImageLoaded]);
 
-  const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !rawCanvasRef.current) return;
-    // Allow picking the exact same file again if user wants to re-run
-    e.target.value = '';
-    setThickenDots(false);
-    resetAllInputs();
-
+  const loadImageBlobIntoPipeline = (blob: Blob) => {
     const img = new Image();
-    const url = URL.createObjectURL(file);
+    const url = URL.createObjectURL(blob);
     img.onload = () => {
-      const c = rawCanvasRef.current!;
-      const scale = Math.min(1, 1400 / img.width);
+      const c = rawCanvasRef.current;
+      if (!c) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      // Keep up to 2200px so mobile 12MP-200MP photos stay razor sharp
+      const maxDim = Math.max(img.width, img.height, 1);
+      const scale = Math.min(1, 2200 / maxDim);
       c.width = Math.max(160, Math.round(img.width * scale));
       c.height = Math.max(100, Math.round(img.height * scale));
       c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
-      setHasImageLoaded(true);
-      URL.revokeObjectURL(url);
-      void runImageAnalysis(true);
+
+      // Store high-res <= 8MB JPEG/original blob for backend OCR
+      if (blob.size <= 8 * 1024 * 1024 && scale === 1) {
+        originalImageBlobRef.current = blob;
+        setHasImageLoaded(true);
+        URL.revokeObjectURL(url);
+        void runImageAnalysis(true);
+      } else {
+        c.toBlob(
+          (hqBlob) => {
+            originalImageBlobRef.current = hqBlob;
+            setHasImageLoaded(true);
+            URL.revokeObjectURL(url);
+            void runImageAnalysis(true);
+          },
+          'image/jpeg',
+          0.96
+        );
+      }
     };
     img.src = url;
+  };
+
+  const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !rawCanvasRef.current) return;
+    e.target.value = '';
+    setThickenDots(false);
+    originalImageBlobRef.current = null;
+    resetAllInputs();
+    loadImageBlobIntoPipeline(file);
   };
 
   const toggleSingleCamera = async () => {
@@ -664,19 +692,30 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     setCameraError('');
     setBarcodeStatus('');
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Camera access is not supported in this browser. Please upload a photo instead.');
+      setCameraError('Camera access is not supported in this browser. Use "Native Camera" or "Upload Photo".');
       return;
     }
     try {
+      // Request 4K / 1080p rear camera stream instead of defaulting to 640x480 VGA
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 3840, min: 1280 },
+          height: { ideal: 2160, min: 720 },
+        },
         audio: false,
       });
       setCameraActive(true);
       const track = stream.getVideoTracks()[0];
-      const caps = (track?.getCapabilities?.() ?? {}) as { torch?: boolean };
+      const caps = (track?.getCapabilities?.() ?? {}) as { torch?: boolean; focusMode?: string[] };
       setTorchSupported(Boolean(caps.torch));
       setTorchOn(false);
+
+      // Enable continuous hardware autofocus if supported by the phone
+      if (caps.focusMode?.includes('continuous')) {
+        track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] }).catch(() => undefined);
+      }
+
       setTimeout(async () => {
         if (!videoRef.current) return;
         videoRef.current.srcObject = stream;
@@ -706,7 +745,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         }
       }, 60);
     } catch {
-      setCameraError('Could not open camera (permission denied or no camera attached). You can upload a photo instead.');
+      setCameraError('Could not open live camera. Use "Native Camera" or "Upload Photo" instead.');
     }
   };
 
@@ -723,13 +762,32 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     }
   };
 
-  const handleSnapAndReadCamera = () => {
+  const handleSnapAndReadCamera = async () => {
     if (!videoRef.current || !rawCanvasRef.current) return;
+    setThickenDots(false);
+    originalImageBlobRef.current = null;
     resetAllInputs();
+
     const v = videoRef.current;
+    const stream = v.srcObject as MediaStream | null;
+    const track = stream?.getVideoTracks()?.[0];
+
+    // Prefer hardware ImageCapture.takePhoto() for full-sensor autofocused still photo on Android/Chrome
+    const IC = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> } }).ImageCapture;
+    if (IC && track) {
+      try {
+        setOcrStatus('Capturing full-resolution autofocus photo…');
+        const photoBlob = await new IC(track).takePhoto();
+        loadImageBlobIntoPipeline(photoBlob);
+        return;
+      } catch {
+        /* Fallback to high-res video frame below */
+      }
+    }
+
     const c = rawCanvasRef.current;
-    c.width = Math.min(1280, v.videoWidth || 640);
-    c.height = Math.round((c.width * (v.videoHeight || 480)) / (v.videoWidth || 640));
+    c.width = v.videoWidth || 1280;
+    c.height = v.videoHeight || 720;
     c.getContext('2d')?.drawImage(v, 0, 0, c.width, c.height);
     setHasImageLoaded(true);
     void runImageAnalysis(true);
@@ -988,12 +1046,16 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
                 <h2 style={{ margin: 0, fontSize: '1.1rem' }}>1 · Photo or Camera (OCR + Barcode)</h2>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-primary btn-sm btn-touch" onClick={toggleSingleCamera}>
+                  <label className="btn btn-primary btn-sm btn-touch" style={{ cursor: 'pointer' }}>
+                    <Camera size={15} /> Native Camera
+                    <input type="file" accept="image/*" capture="environment" onChange={handleUploadImage} style={{ display: 'none' }} />
+                  </label>
+                  <button type="button" className="btn btn-sm btn-touch" onClick={toggleSingleCamera}>
                     {cameraActive ? <CameraOff size={15} /> : <Camera size={15} />}
-                    {cameraActive ? 'Stop Camera' : 'Start Camera'}
+                    {cameraActive ? 'Stop Live Cam' : 'Live Viewfinder'}
                   </button>
                   <label className="btn btn-sm btn-touch" style={{ cursor: 'pointer' }}>
-                    <Upload size={15} /> Upload Photo
+                    <Upload size={15} /> Gallery
                     <input type="file" accept="image/*" onChange={handleUploadImage} style={{ display: 'none' }} />
                   </label>
                 </div>
@@ -1044,7 +1106,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                       type="button"
                       className="btn btn-primary btn-touch"
                       disabled={ocrRunning}
-                      onClick={handleSnapAndReadCamera}
+                      onClick={() => void handleSnapAndReadCamera()}
                     >
                       {ocrRunning ? <Loader2 size={15} /> : <ScanText size={15} />}
                       Snap &amp; Read Label (OCR)
@@ -1323,6 +1385,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
+                        originalImageBlobRef.current = null;
                         resetAllInputs();
                         setHasImageLoaded(false);
                       }}

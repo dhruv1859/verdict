@@ -404,12 +404,12 @@ def _run_ocr_sync(raw_bytes: bytes) -> dict[str, Any]:
     # Barcode detection on original crisp frame
     barcode_text, barcode_format, bar_regions = _detect_barcodes(img)
 
-    # Cap max dimension to 800px for fast mobile OCR throughput
+    # Cap max dimension to 1400px so small foil batch text stays crisp while bounding CPU time
     h, w = img.shape[:2]
     max_side = max(h, w)
     ocr_img = img
-    if max_side > 800:
-        scale = 800.0 / max_side
+    if max_side > 1400:
+        scale = 1400.0 / max_side
         ocr_img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
     elif w < 420:
         ocr_img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
