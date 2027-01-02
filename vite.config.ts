@@ -68,6 +68,10 @@ export default defineConfig({
         ],
       },
       workbox: {
+        cacheId: 'lmr-pwa-v3',
+        cleanupOutdatedCaches: true,
+        skipWaiting: true,
+        clientsClaim: true,
         maximumFileSizeToCacheInBytes: 25 * 1024 * 1024,
         globPatterns: ['**/*.{js,mjs,css,html,svg,png,jpg,json,woff2,onnx,wasm,txt}'],
         globIgnores: ['**/assets/ort-wasm-*.wasm'],

@@ -299,7 +299,7 @@ export const StockScreen: React.FC<StockScreenProps> = ({
             {sweptRows.map(({ item, match, hasSister }) => {
               const reason = hasSister
                 ? match.sisterBatchAdvisories[0].message
-                : match.topCandidate?.entry.failedTest ?? 'Not on loaded recall list.';
+                : match.topCandidate?.entry.failedTest ?? 'Not on loaded NSQ-listed database.';
               const flagged = match.verdict !== 'NOT LISTED' || hasSister;
               return (
                 <tr key={item.id}>

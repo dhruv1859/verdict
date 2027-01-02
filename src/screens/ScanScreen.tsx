@@ -95,6 +95,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   // Pack inputs (never pre-seeded with fake values)
   const [batch, setBatch] = useState('');
   const [product, setProduct] = useState('');
+  const [genericName, setGenericName] = useState('');
   const [expiry, setExpiry] = useState('');
   const [mfg, setMfg] = useState('');
   const [maker, setMaker] = useState('');
@@ -218,6 +219,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const resetAllInputs = () => {
     setBatch('');
     setProduct('');
+    setGenericName('');
     setExpiry('');
     setMfg('');
     setMaker('');
@@ -314,7 +316,9 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       }
       if (res.parsedMfg) setMfg(res.parsedMfg);
       if (res.parsedMaker) setMaker(res.parsedMaker);
-      if (res.parsedProduct) setProduct(res.parsedProduct);
+      if (res.parsedBrand) setProduct(res.parsedBrand);
+      else if (res.parsedProduct) setProduct(res.parsedProduct);
+      if (res.parsedGeneric) setGenericName(res.parsedGeneric);
       if (res.parsedGtin && !nextQr) {
         nextQr = res.parsedGtin;
         setQrInput(res.parsedGtin);
@@ -330,7 +334,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       setDetectedRegions(mergedOfflineRegions);
 
       const summaryBits: string[] = [];
-      if (res.parsedProduct) summaryBits.push(`Medicine: ${res.parsedProduct}`);
+      if (res.parsedBrand || res.parsedProduct) summaryBits.push(`Brand: ${res.parsedBrand || res.parsedProduct}`);
+      if (res.parsedGeneric) summaryBits.push(`Generic: ${res.parsedGeneric}`);
       if (res.parsedMaker) summaryBits.push(`Maker: ${res.parsedMaker}`);
       if (res.parsedBatch) summaryBits.push(`Batch/Lot ${res.parsedBatch}`);
       const timingTag =
@@ -683,7 +688,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     /syrup|susp|drop|saline/i.test(product);
 
   const hasAnyScanData = Boolean(
-    hasImageLoaded || effectiveBatch || product || expiry || maker || qrInput || ocrResult
+    hasImageLoaded || effectiveBatch || product || genericName || expiry || maker || qrInput || ocrResult
   );
 
   return (
@@ -696,7 +701,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
           <p className="page-subtitle">
             {roleMode === 'Caregiver'
               ? 'Upload a photo, scan a barcode, or type the batch number printed on the pack.'
-              : 'Upload a bottle/box/strip photo, scan with your camera, or enter details manually to check local & live recalls.'}
+              : 'Upload a bottle/box/strip photo, scan with your camera, or enter details manually to check against NSQ-listed batches.'}
           </p>
         </div>
 
@@ -1076,17 +1081,30 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               </div>
 
               <div style={{ display: 'grid', gap: '10px' }}>
-                <label>
-                  <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
-                    MEDICINE / PRODUCT NAME
-                  </span>
-                  <input
-                    className="input"
-                    value={product}
-                    onChange={(e) => setProduct(e.target.value)}
-                    placeholder="Auto-filled from photo or type medicine name"
-                  />
-                </label>
+                <div className="grid-2" style={{ gap: '8px' }}>
+                  <label>
+                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                      BRAND NAME (HEADING)
+                    </span>
+                    <input
+                      className="input"
+                      value={product}
+                      onChange={(e) => setProduct(e.target.value)}
+                      placeholder="Auto-filled from heading or type brand"
+                    />
+                  </label>
+                  <label>
+                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                      GENERIC / COMPOSITION
+                    </span>
+                    <input
+                      className="input"
+                      value={genericName}
+                      onChange={(e) => setGenericName(e.target.value)}
+                      placeholder="Auto-filled generic & strength (e.g. 40 mg)"
+                    />
+                  </label>
+                </div>
 
                 <label>
                   <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
@@ -1173,8 +1191,12 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   <h2 style={{ margin: '0 0 10px', fontSize: '1.05rem' }}>What We Detected From Your Pack</h2>
                   <div style={{ display: 'grid', gap: '6px', fontSize: '13.5px' }}>
                     <div>
-                      <strong>Medicine:</strong>{' '}
+                      <strong>Brand:</strong>{' '}
                       {product || <span style={{ color: 'var(--ink-muted)' }}>Not identified yet</span>}
+                    </div>
+                    <div>
+                      <strong>Generic Name:</strong>{' '}
+                      {genericName || <span style={{ color: 'var(--ink-muted)' }}>Not detected</span>}
                     </div>
                     <div>
                       <strong>Manufacturer:</strong>{' '}
@@ -1273,10 +1295,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                       </div>
                     ) : (
                       <div>
-                        <h3 style={{ margin: '0 0 4px', fontSize: '1.1rem' }}>Not Found in Local Recall List</h3>
+                        <h3 style={{ margin: '0 0 4px', fontSize: '1.1rem' }}>Not Found in Loaded NSQ-Listed Entries</h3>
                         <p style={{ margin: '0 0 10px', fontSize: '13.5px' }}>
-                          <strong>Not listed does not guarantee safety.</strong> Your offline database currently holds{' '}
-                          {ledger.length} entries from {coverage.reportingStates.length}/{coverage.totalStatesUTs} states
+                          <strong>Not NSQ-listed does not guarantee safety.</strong> Your offline database currently holds{' '}
+                          {ledger.length} NSQ-listed entries from {coverage.reportingStates.length}/{coverage.totalStatesUTs} states
                           ({coverage.silentStates.length} states silent).
                         </p>
                       </div>

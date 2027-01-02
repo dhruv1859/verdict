@@ -132,13 +132,14 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(parsed.parsedProduct).toContain('500 mg');
   });
 
-  it('extracts brand-strength headline, fixes 40 G -> 40 mg, and extracts Marketed by maker on Indian strips', () => {
-    const strip = `TELMIKIND-40\nEach uncoated tablet contains :\nTelmisartan IP 40 G\nManufactured in India by : Synokem Pharmaceuticals\nMarketed by :\nMankind Pharma Ltd\nB.N01 TAZ9981\nMFG: 06/2026\nEXP: 05/2028`;
+  it('extracts brand separately from generic name, fixes 40 G -> 40 mg, and prefers Manufactured in India by maker', () => {
+    const strip = `TELMIKIND-40\nEach uncoated tablet contains :\nTelmisartan IP 40 G\nManufactured in India by :\nSynokem Pharmaceuticals Ltd\nMarketed by :\nMankind Pharma Ltd\nB.N01 TAZ9981\nMFG: 06/2026\nEXP: 05/2028`;
     const parsed = parseMedicineStripText(strip);
-    expect(parsed.parsedProduct).toContain('TELMIKIND-40');
-    expect(parsed.parsedProduct).toContain('40 mg');
-    expect(parsed.parsedProduct).not.toContain('40 G');
-    expect(parsed.parsedMaker).toContain('Pharma');
+    expect(parsed.parsedBrand).toBe('TELMIKIND-40');
+    expect(parsed.parsedGeneric).toContain('Telmisartan IP');
+    expect(parsed.parsedGeneric).toContain('40 mg');
+    expect(parsed.parsedGeneric).not.toContain('40 G');
+    expect(parsed.parsedMaker).toBe('Synokem Pharmaceuticals Ltd');
     expect(parsed.parsedBatch).toBe('TAZ9981');
     expect(parsed.parsedMfg).toBe('06/2026');
     expect(parsed.parsedExpiry).toBe('05/2028');

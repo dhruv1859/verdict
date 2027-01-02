@@ -357,7 +357,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRecognizeRequest>) => {
       height: msg.height,
     };
 
-    const [detW, detH] = chooseDetectionDimensions(msg.width, msg.height, 768);
+    const [detW, detH] = chooseDetectionDimensions(msg.width, msg.height, 896);
 
     const statusDet: WorkerStatusMessage = {
       id: msg.id,

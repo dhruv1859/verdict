@@ -7,7 +7,7 @@ export const VerdictBadge: React.FC<{ verdict: VerdictType }> = ({ verdict }) =>
     return (
       <span className="verdict-pill verdict-match">
         <ShieldAlert size={13} aria-hidden="true" />
-        MATCH · PULL STOCK
+        NSQ-LISTED MATCH · PULL STOCK
       </span>
     );
   }
@@ -15,14 +15,14 @@ export const VerdictBadge: React.FC<{ verdict: VerdictType }> = ({ verdict }) =>
     return (
       <span className="verdict-pill verdict-near">
         <AlertTriangle size={13} aria-hidden="true" />
-        NEAR MATCH · CHECK STRIP
+        NEAR MATCH TO NSQ-LISTED · CHECK STRIP
       </span>
     );
   }
   return (
     <span className="verdict-pill verdict-unlisted">
       <Info size={13} aria-hidden="true" />
-      NOT LISTED · VERIFY SEAL
+      NOT NSQ-LISTED · VERIFY SEAL
     </span>
   );
 };

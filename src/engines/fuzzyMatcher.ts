@@ -392,9 +392,9 @@ export function matchAgainstLedger(
     coverageSnapshot: coverage,
     safetyPromise:
       verdict === 'NOT LISTED'
-        ? `NOT LISTED never means safe. ${coverage.silentStates.length} of ${coverage.totalStatesUTs} states & UTs reported no data in this ledger cycle (age: ${coverage.alertAgeDays} days). Inspect manufacturer licence and intact foil seal.`
+        ? `NOT NSQ-LISTED never means safe. ${coverage.silentStates.length} of ${coverage.totalStatesUTs} states & UTs reported no data in this ledger cycle (age: ${coverage.alertAgeDays} days). Inspect manufacturer licence and intact foil seal.`
         : verdict === 'NEAR MATCH'
-          ? 'One field differs or OCR confidence is uncertain. Hold dispensing and confirm visually against the printed strip.'
-          : 'Confirmed NSQ alert match. Pull pack from shelf immediately, log to Quarantine, and notify Drug Control.',
+          ? 'One field differs or OCR confidence is uncertain near an NSQ-listed entry. Hold dispensing and confirm visually against the printed strip.'
+          : 'Confirmed NSQ-listed alert match. Pull pack from shelf immediately, log to Quarantine, and notify Drug Control.',
   };
 }

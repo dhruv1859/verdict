@@ -40,6 +40,8 @@ export interface OcrExtractionResult {
   parsedBatch: string | null;
   parsedExpiry: string | null;
   parsedMfg: string | null;
+  parsedBrand: string | null;
+  parsedGeneric: string | null;
   parsedProduct: string | null;
   parsedMaker: string | null;
   parsedSerial: string | null;
@@ -138,17 +140,33 @@ function extractNormalizedStrength(text: string): string | null {
 function isLikelyCompanyName(s: string): boolean {
   const t = s.trim();
   if (t.length < 4 || t.length > 68) return false;
-  if (/^(lic|no\.?|date|plot|khasra|survey|road|industrial|phase|sector|dist)/i.test(t)) return false;
+  if (/^(lic|m\.?\s*l\.?\s*no|mfg\.?\s*lic|no\.?|date|plot|khasra|survey|road|industrial|phase|sector|dist|regd|trade\s*mark)/i.test(t)) {
+    return false;
+  }
   return /[A-Za-z]{3,}/.test(t);
 }
 
+function normalizeInlineStrength(line: string): string {
+  const norm = extractNormalizedStrength(line);
+  if (!norm) return line;
+  return line.replace(/(?:^|(?<=[^A-Za-z0-9]|IP|BP|USP))(\d+(?:\.\d+)?)\s*(?:m[gq]|ng|rnq|[Gg])\b/, (m, num) => {
+    const prefix = m.startsWith(' ') ? ' ' : '';
+    return `${prefix}${num} mg`.includes(norm) ? `${prefix}${norm}` : m;
+  });
+}
+
 /**
- * Parses raw OCR text from a medicine bottle label, box, or blister strip into structured fields.
+ * Parses raw OCR text (plus optional Worker line bounding boxes for heading-size scoring) into structured fields.
  */
-export function parseMedicineStripText(rawText: string): {
+export function parseMedicineStripText(
+  rawText: string,
+  rawLines?: WorkerRecognizedLine[]
+): {
   parsedBatch: string | null;
   parsedExpiry: string | null;
   parsedMfg: string | null;
+  parsedBrand: string | null;
+  parsedGeneric: string | null;
   parsedProduct: string | null;
   parsedMaker: string | null;
   parsedSerial: string | null;
@@ -165,6 +183,7 @@ export function parseMedicineStripText(rawText: string): {
   let parsedBatch: string | null = null;
   let parsedExpiry: string | null = null;
   let parsedMfg: string | null = null;
+  let parsedGeneric: string | null = null;
   let parsedProduct: string | null = null;
   let parsedMaker: string | null = null;
   let parsedSerial: string | null = null;
@@ -181,32 +200,64 @@ export function parseMedicineStripText(rawText: string): {
   const serMatch = normalized.match(/\b(?:SER|SERIAL)\s*[:#]?\s*([A-Z0-9_\-]{4,24})/i);
   if (serMatch?.[1]) parsedSerial = serMatch[1].trim();
 
-  // Extract company candidates from "Marketed by:" and "Manufactured [in India] by:"
-  const makerCandidates: string[] = [];
+  // Extract manufacturer: strictly prioritize "Manufactured in India by" / "Mfd. by" over "Marketed by"
+  const mfdCandidates: string[] = [];
+  const marketedCandidates: string[] = [];
+  const mfdHeaderRe =
+    /(?:Manufactured(?:\s+in\s+[A-Za-z]+)?\s*by|Mfd\.?(?:\s+in\s+[A-Za-z]+)?\s*by|Mfg\.?\s*by)\b\s*[:.\-]?\s*(.*)/i;
+  const marketedHeaderRe = /Marketed\s*by\b\s*[:.\-]?\s*(.*)/i;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const headerMatch = line.match(
-      /(?:Marketed\s*by|Manufactured(?:\s+in\s+[A-Za-z]+)?\s*by|Mfd\.?(?:\s+in\s+[A-Za-z]+)?\s*by|Mfg\.?\s*by)\s*[:.\-]?\s*(.*)/i
-    );
-    if (headerMatch) {
-      const rest = (headerMatch[1] ?? '').trim();
+    const mfdHit = line.match(mfdHeaderRe);
+    if (mfdHit) {
+      const rest = (mfdHit[1] ?? '').trim();
       if (isLikelyCompanyName(rest)) {
-        makerCandidates.push(rest.slice(0, 64));
+        mfdCandidates.push(rest.slice(0, 64));
       } else {
-        if (i + 1 < lines.length && isLikelyCompanyName(lines[i + 1])) {
-          makerCandidates.push(lines[i + 1].slice(0, 64));
+        for (const off of [1, 2]) {
+          if (i + off < lines.length && isLikelyCompanyName(lines[i + off])) {
+            mfdCandidates.push(lines[i + off].slice(0, 64));
+            break;
+          }
         }
-        if (i + 2 < lines.length && isLikelyCompanyName(lines[i + 2])) {
-          makerCandidates.push(lines[i + 2].slice(0, 64));
+      }
+      continue;
+    }
+
+    // Handle split line: "Manufactured in India" followed by "by : <Company>" or "by"
+    if (/^Manufactured(?:\s+in\s+[A-Za-z]+)?$/i.test(line) && i + 1 < lines.length && /^by\b/i.test(lines[i + 1])) {
+      const afterBy = lines[i + 1].replace(/^by\s*[:.\-]?\s*/i, '').trim();
+      if (isLikelyCompanyName(afterBy)) {
+        mfdCandidates.push(afterBy.slice(0, 64));
+      } else if (i + 2 < lines.length && isLikelyCompanyName(lines[i + 2])) {
+        mfdCandidates.push(lines[i + 2].slice(0, 64));
+      }
+      continue;
+    }
+
+    const mktHit = line.match(marketedHeaderRe);
+    if (mktHit) {
+      const rest = (mktHit[1] ?? '').trim();
+      if (isLikelyCompanyName(rest)) {
+        marketedCandidates.push(rest.slice(0, 64));
+      } else {
+        for (const off of [1, 2]) {
+          if (i + off < lines.length && isLikelyCompanyName(lines[i + off])) {
+            marketedCandidates.push(lines[i + off].slice(0, 64));
+            break;
+          }
         }
       }
     }
   }
+
   const suffixCompanyRe =
     /\b(pharma(?:\s+pvt\.?)?\s+ltd\.?|pvt\.?\s*ltd\.?|labs?\s+limited|laboratories|pharmaceuticals?|overseas|remedies|healthcare|lifesciences|llc|inc\.|biologics)\b/i;
-  if (makerCandidates.length > 0) {
-    parsedMaker =
-      makerCandidates.find((c) => suffixCompanyRe.test(c)) ?? makerCandidates[0];
+  if (mfdCandidates.length > 0) {
+    parsedMaker = mfdCandidates.find((c) => suffixCompanyRe.test(c)) ?? mfdCandidates[0];
+  } else if (marketedCandidates.length > 0) {
+    parsedMaker = marketedCandidates.find((c) => suffixCompanyRe.test(c)) ?? marketedCandidates[0];
   } else {
     const companyLine = lines.find((l) => suffixCompanyRe.test(l) && l.length <= 64);
     if (companyLine) parsedMaker = companyLine;
@@ -240,10 +291,27 @@ export function parseMedicineStripText(rawText: string): {
     parsedMfg = p.valid ? mMatch[1].trim() : null;
   }
 
+  // Compute visual text-height map when bounding boxes from PP-OCRv4 are available
+  const lineHeightByText = new Map<string, number>();
+  let medianVisualHeight = 0;
+  if (rawLines && rawLines.length > 0) {
+    const heights = rawLines.map((ln) => {
+      const uprightH = ln.bestAngle === 90 || ln.bestAngle === 270 ? ln.boxWidth : ln.boxHeight;
+      return Math.max(1, uprightH);
+    });
+    const sortedH = [...heights].sort((a, b) => a - b);
+    medianVisualHeight = sortedH[Math.floor(sortedH.length / 2)] || 1;
+    rawLines.forEach((ln, idx) => {
+      const k = ln.text.replace(/\s+/g, ' ').trim().toUpperCase();
+      const prev = lineHeightByText.get(k) ?? 0;
+      if (heights[idx] > prev) lineHeightByText.set(k, heights[idx]);
+    });
+  }
+
   const upperAll = normalized.toUpperCase();
   const knownHit = KNOWN_DRUGS.find((d) => upperAll.includes(d));
 
-  let bestScore = -1;
+  let bestGenericScore = -1;
   let bestBrandLine: string | null = null;
   let bestBrandScore = -1;
 
@@ -261,18 +329,24 @@ export function parseMedicineStripText(rawText: string): {
     const isCompositionSubLine = /\b(contains|eq\.?\s*to|equivalent|colour|lake\s+of|titanium\s+dioxide|excipients\s+q\.?s)\b/i.test(
       clean
     );
-    const hasGenericDrugWord = knownHit ? clean.toUpperCase().includes(knownHit) : false;
-    const isConciseBrand =
-      !isCompositionSubLine &&
-      !hasGenericDrugWord &&
-      clean.length <= 28 &&
-      !/\b(tablets?|capsules?|syrup|suspension|injection|cream|drops|coated|uncoated)\b/i.test(clean) &&
-      /^[A-Za-z][A-Za-z0-9\-\s+®™*]{2,26}$/.test(clean) &&
-      (/\b[A-Z]{4,}(?:-\d{1,4})?\b/.test(clean) || /[A-Za-z]+-\d{1,4}\b/.test(clean));
+    const hasGenericDrugWord = KNOWN_DRUGS.some((d) => clean.toUpperCase().includes(d));
+    const visualH = lineHeightByText.get(clean.toUpperCase()) ?? 0;
+    const headingRatio = medianVisualHeight > 0 && visualH > 0 ? visualH / medianVisualHeight : 1;
 
-    if (isConciseBrand) {
-      let bScore = 8;
-      if (/^[A-Z0-9\-\s+®™]+$/.test(clean)) bScore += 4;
+    // 1. Score Brand from large heading text (height >= 1.3x median OR crisp uppercase/hyphenated brand headline)
+    const isConciseHeading =
+      !isCompositionSubLine &&
+      clean.length <= 30 &&
+      !/\b(tablets?|capsules?|syrup|suspension|injection|cream|drops|coated|uncoated)\b/i.test(clean) &&
+      /^[A-Za-z][A-Za-z0-9\-\s+®™*]{2,28}$/.test(clean) &&
+      ((headingRatio >= 1.3 && alphaCount >= 4) ||
+        (!hasGenericDrugWord && (/\b[A-Z]{4,}(?:-\d{1,4})?\b/.test(clean) || /[A-Za-z]+-\d{1,4}\b/.test(clean))));
+
+    if (isConciseHeading) {
+      let bScore = 6;
+      if (headingRatio >= 1.35) bScore += Math.min(12, Math.round((headingRatio - 1) * 10));
+      if (!hasGenericDrugWord) bScore += 4;
+      if (/^[A-Z0-9\-\s+®™]+$/.test(clean)) bScore += 3;
       if (/-\d{1,4}\b/.test(clean)) bScore += 4;
       if (bScore > bestBrandScore) {
         bestBrandScore = bScore;
@@ -280,34 +354,40 @@ export function parseMedicineStripText(rawText: string): {
       }
     }
 
+    // 2. Score Generic / Pharmacopeia composition line separately
     const hasRealWord = /\b[A-Za-z]{4,}\b/.test(
       clean.replace(/\b(tablets?|capsules?|syrup|drops|suspension|injection)\b/gi, '')
     );
-    let score = 0;
-    if (hasGenericDrugWord) score += 7;
-    if (hasRealWord) score += 3;
-    if (extractNormalizedStrength(clean)) score += 4;
+    let gScore = 0;
+    if (hasGenericDrugWord) gScore += 8;
+    if (extractNormalizedStrength(clean)) gScore += 4;
     if (/\b(capsules?|tablets?|syrup|suspension|injection|cream|drops|usp|ip|bp)\b/i.test(clean)) {
-      score += 3;
+      gScore += 4;
     }
-    if (isCompositionSubLine) score -= 5;
-    if (/^[A-Z0-9\s\-\.\*\+]{5,}$/.test(clean)) score += 1;
-    if (clean.length > 52) score -= 2;
+    if (hasRealWord) gScore += 2;
+    if (isCompositionSubLine) gScore -= 4;
+    if (bestBrandLine && clean.replace(/[®™*]+/g, '').trim() === bestBrandLine && !hasGenericDrugWord) {
+      gScore -= 6;
+    }
+    if (clean.length > 52) gScore -= 2;
 
-    if (score > bestScore) {
-      bestScore = score;
-      parsedProduct = clean.slice(0, 64);
+    if (gScore > bestGenericScore && (hasGenericDrugWord || /\b(capsules?|tablets?|usp|ip|bp)\b/i.test(clean) || !isConciseHeading)) {
+      bestGenericScore = gScore;
+      parsedGeneric = normalizeInlineStrength(clean).slice(0, 64);
     }
   }
 
-  // Prefer crisp brand headline (e.g. "TELMIKIND-40" or "CALDIKIND") over generic composition line
-  if (bestBrandLine) {
-    parsedProduct = bestBrandLine;
-  } else if (knownHit && (!parsedProduct || !parsedProduct.toUpperCase().includes(knownHit))) {
-    parsedProduct = knownHit;
+  if (!parsedGeneric && knownHit) {
+    const str = extractNormalizedStrength(normalized);
+    parsedGeneric = str ? `${knownHit} ${str}` : knownHit;
+  }
+  if (parsedGeneric && !/\b\d+\s*(mg|mcg|ug|iu|g|ml|%)\b/i.test(parsedGeneric)) {
+    const str = extractNormalizedStrength(normalized);
+    if (str) parsedGeneric = `${parsedGeneric} ${str}`.trim();
   }
 
   const strengthNormalized = extractNormalizedStrength(normalized);
+  parsedProduct = bestBrandLine ?? parsedGeneric;
   if (parsedProduct && strengthNormalized && !/\b\d+\s*(mg|mcg|ug|iu|g|ml|%)\b/i.test(parsedProduct)) {
     parsedProduct = `${parsedProduct} (${strengthNormalized})`.slice(0, 64);
   }
@@ -316,6 +396,8 @@ export function parseMedicineStripText(rawText: string): {
     parsedBatch,
     parsedExpiry,
     parsedMfg,
+    parsedBrand: bestBrandLine,
+    parsedGeneric,
     parsedProduct,
     parsedMaker,
     parsedSerial,
@@ -513,7 +595,7 @@ export async function runCanvasOcr(
     worker.postMessage(req, [rgbaBuffer]);
   });
 
-  const parsed = parseMedicineStripText(workerResult.rawText);
+  const parsed = parseMedicineStripText(workerResult.rawText, workerResult.lines);
   const regions = buildRegionsFromWorkerLines(workerResult.lines, width, height, parsed);
 
   return {
