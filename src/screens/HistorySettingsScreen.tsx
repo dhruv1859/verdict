@@ -123,7 +123,7 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
           return;
         }
         onImportBundle(parsed.entries, { ...parsed.manifest, verified: true });
-        setBundleMsg(`Imported & verified ${parsed.entries.length} recalled batches.`);
+        setBundleMsg(`Imported & verified ${parsed.entries.length} NSQ-listed batches.`);
       } catch {
         setBundleMsg('Could not read bundle file.');
       }
@@ -380,7 +380,7 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
               Compact SMS Alert Digest (160 chars)
             </h2>
             <p style={{ margin: '0 0 10px', fontSize: '13px', color: 'var(--ink-muted)' }}>
-              Encodes high-priority recalled batches into a single short SMS for basic phones without internet.
+              Encodes high-priority NSQ-listed batches into a single short SMS for basic phones without internet.
             </p>
             <textarea
               rows={3}

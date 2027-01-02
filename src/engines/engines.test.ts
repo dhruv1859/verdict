@@ -6,8 +6,16 @@ import type { DeltaManifest, LedgerEntry } from './types';
 import { ingestTabularAlerts, parseMessyPdfDate, toBatchCanonical, toBatchSkeleton } from './dateNormalizer';
 import { matchAgainstLedger } from './fuzzyMatcher';
 import { parseGs1AndCompare, validateGtinCheckDigit } from './gs1Parser';
-import { upcToProductNdcCandidates } from './liveLookup';
 import { extractDbBoxesFromProbMap } from './dbPostProcess';
+import {
+  mapBoxFrom90CwToOrig,
+  mergeDetectedBoxes,
+  rotateRgbaDeskew,
+  rotateRgbaExact,
+  scoreOcrCandidate,
+  toGreyscaleRgba,
+  toPurpleInkBoostRgba,
+} from './foilPreprocess';
 import { parseMedicineStripText } from './ocrEngine';
 import { extractTextFromPdfBuffer } from './pdfIngest';
 
@@ -115,15 +123,50 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(parsed.parsedProduct).toContain('CALCIUM');
   });
 
-  it('extracts NDC, maker, lot, and product from bottle labels and converts UPC-A to NDC', () => {
-    const label = `NDC 81964-350-98\nAMOXICILLIN\nCAPSULES, USP\n500 mg\nDispense in a tight container.\nMfd. by: USAntibiotics, LLC, Bristol, TN 37620\nLOT: JEK_LOT\nEXP: 10/2026`;
+  it('extracts maker, lot, and product from bottle labels without NDC fields', () => {
+    const label = `AMOXICILLIN\nCAPSULES, USP\n500 mg\nDispense in a tight container.\nMfd. by: USAntibiotics, LLC, Bristol, TN 37620\nLOT: JEK_LOT\nEXP: 10/2026`;
     const parsed = parseMedicineStripText(label);
-    expect(parsed.parsedNdc).toBe('81964-350-98');
     expect(parsed.parsedMaker).toContain('USAntibiotics');
     expect(parsed.parsedBatch).toBe('JEK_LOT');
     expect(parsed.parsedExpiry).toBe('10/2026');
     expect(parsed.parsedProduct).toContain('500 mg');
-    expect(upcToProductNdcCandidates('381964350982')).toContain('81964-350');
+  });
+
+  it('extracts brand-strength headline, fixes 40 G -> 40 mg, and extracts Marketed by maker on Indian strips', () => {
+    const strip = `TELMIKIND-40\nEach uncoated tablet contains :\nTelmisartan IP 40 G\nManufactured in India by : Synokem Pharmaceuticals\nMarketed by :\nMankind Pharma Ltd\nB.N01 TAZ9981\nMFG: 06/2026\nEXP: 05/2028`;
+    const parsed = parseMedicineStripText(strip);
+    expect(parsed.parsedProduct).toContain('TELMIKIND-40');
+    expect(parsed.parsedProduct).toContain('40 mg');
+    expect(parsed.parsedProduct).not.toContain('40 G');
+    expect(parsed.parsedMaker).toContain('Pharma');
+    expect(parsed.parsedBatch).toBe('TAZ9981');
+    expect(parsed.parsedMfg).toBe('06/2026');
+    expect(parsed.parsedExpiry).toBe('05/2028');
+  });
+
+  it('matches batch, product, and manufacturer together against NSQ-listed entries', () => {
+    // Reject coincidental batch collision when both product and manufacturer disagree
+    const mismatch = matchAgainstLedger(
+      { batch: 'MT-25D55', product: 'Telmikind-40 (40 mg)', maker: 'Mankind Pharma Ltd' },
+      SEED_LEDGER_ENTRIES,
+      SEED_COVERAGE
+    );
+    expect(mismatch.verdict).toBe('NOT LISTED');
+
+    // Confirm MATCH when batch, product, and manufacturer agree
+    const exactEntry = SEED_LEDGER_ENTRIES[0];
+    const agree = matchAgainstLedger(
+      {
+        batch: exactEntry.batchRaw,
+        product: exactEntry.product,
+        maker: exactEntry.makerClean,
+        ocrConfidence: 0.95,
+      },
+      SEED_LEDGER_ENTRIES,
+      SEED_COVERAGE
+    );
+    expect(agree.verdict).toBe('MATCH');
+    expect(agree.topCandidate?.explanation).toContain('NSQ-listed');
   });
 
   it('recovers full PARACETAMOL drug name and multi-line manufacturer from noisy foil strip OCR', () => {
@@ -150,6 +193,64 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(boxes[0].x1).toBeGreaterThan(760);
     expect(boxes[0].y0).toBeLessThan(200);
     expect(boxes[0].y1).toBeGreaterThan(320);
+  });
+
+  it('rotates, deskews, boosts purple ink on foil, and compares OCR candidates cleanly', () => {
+    // 4x2 test image with purple pixel (R=130, G=40, B=210) at top-left, neutral grey silver foil elsewhere
+    const data = new Uint8ClampedArray(4 * 2 * 4);
+    for (let i = 0; i < 8; i++) {
+      const p = i * 4;
+      if (i === 0) {
+        data[p] = 130;
+        data[p + 1] = 40;
+        data[p + 2] = 210;
+      } else {
+        data[p] = 200;
+        data[p + 1] = 200;
+        data[p + 2] = 200;
+      }
+      data[p + 3] = 255;
+    }
+    const img = { data, width: 4, height: 2 };
+    const rot90 = rotateRgbaExact(img, 90);
+    expect(rot90.width).toBe(2);
+    expect(rot90.height).toBe(4);
+    const deskewed = rotateRgbaDeskew(img, 4);
+    expect(deskewed.width).toBe(4);
+
+    const gray = toGreyscaleRgba(img);
+    expect(gray.data[0]).toBeLessThan(gray.data[4]);
+
+    // Purple ink should appear darker (lower RGB) than silver foil after inversion boost
+    const purple = toPurpleInkBoostRgba(img);
+    expect(purple.data[0]).toBeLessThan(purple.data[4]);
+
+    const mapped = mapBoxFrom90CwToOrig(
+      {
+        x0: 10,
+        y0: 20,
+        x1: 50,
+        y1: 35,
+        points: [
+          [10, 20],
+          [50, 20],
+          [50, 35],
+          [10, 35],
+        ],
+        angleDeg: 0,
+        boxWidth: 40,
+        boxHeight: 15,
+        score: 0.9,
+      },
+      200,
+      100
+    );
+    expect(mapped.x0).toBe(20);
+    expect(mapped.y0).toBe(50);
+
+    const merged = mergeDetectedBoxes([mapped], [mapped]);
+    expect(merged.length).toBe(1);
+    expect(scoreOcrCandidate('A0TAZ014', 0.91)).toBeGreaterThan(scoreOcrCandidate('9', 0.99));
   });
 
   it('verifies Python-signed live CDSCO Ed25519 snapshot bundle via Web Crypto', async () => {

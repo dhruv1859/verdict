@@ -106,25 +106,37 @@ function jaroWinkler(s1: string, s2: string): number {
 }
 
 function tokenJaccard(a: string, b: string): number {
-  const stop = new Set(['ip', 'bp', 'usp', 'tab', 'tabs', 'tablets', 'tablet', 'inj', 'ms', 'pvt', 'ltd']);
-  const ta = new Set(
-    a
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length > 1 && !stop.has(t))
-  );
-  const tb = new Set(
-    b
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length > 1 && !stop.has(t))
-  );
-  if (!ta.size || !tb.size) return jaroWinkler(a, b);
-  let intersect = 0;
-  ta.forEach((t) => {
-    if (tb.has(t)) intersect++;
-  });
-  return intersect / new Set([...ta, ...tb]).size;
+  const stop = new Set(['ip', 'bp', 'usp', 'tab', 'tabs', 'tablets', 'tablet', 'inj', 'ms', 'pvt', 'ltd', 'limited']);
+  const ta = a
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length > 1 && !stop.has(t));
+  const tb = b
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length > 1 && !stop.has(t));
+  if (!ta.length || !tb.length) return jaroWinkler(a, b);
+  let matchedWeight = 0;
+  const matchedB = new Set<number>();
+  for (const wa of ta) {
+    let bestW = 0;
+    let bestIdx = -1;
+    for (let j = 0; j < tb.length; j++) {
+      if (matchedB.has(j)) continue;
+      const wb = tb[j];
+      const sim = wa === wb ? 1 : jaroWinkler(wa, wb) >= 0.84 ? jaroWinkler(wa, wb) : 0;
+      if (sim > bestW) {
+        bestW = sim;
+        bestIdx = j;
+      }
+    }
+    if (bestIdx >= 0 && bestW > 0) {
+      matchedB.add(bestIdx);
+      matchedWeight += bestW;
+    }
+  }
+  const denom = Math.max(ta.length, tb.length);
+  return denom > 0 ? matchedWeight / denom : 0;
 }
 
 function collectConfusableEdits(qCanon: string, lCanon: string): ConfusableEdit[] {
@@ -217,16 +229,14 @@ function scoreEntry(query: MatchQuery, entry: LedgerEntry): MatchCandidate {
   else if (skeletonExact) batchScore = 0.94;
   else if (qCanon) batchScore = Math.max(0, 1 - editDist / maxLen);
 
-  // Dynamic weight redistribution when optional fields are missing
-  let wBatch = 0.50;
+  // Match batch, product, and manufacturer together; redistribute missing optional weights dynamically
+  let wBatch = 0.45;
   let wProd = 0.25;
-  let wExp = 0.15;
-  let wMaker = 0.10;
+  let wExp = 0.10;
+  let wMaker = 0.20;
 
   const hasProduct = Boolean(query.product?.trim());
-  const prodScore = hasProduct
-    ? Math.max(tokenJaccard(query.product!, entry.product), jaroWinkler(query.product!, entry.product))
-    : 0;
+  const prodScore = hasProduct ? tokenJaccard(query.product!, entry.product) : 0;
   if (!hasProduct) {
     wBatch += wProd;
     wProd = 0;
@@ -261,14 +271,14 @@ function scoreEntry(query: MatchQuery, entry: LedgerEntry): MatchCandidate {
   const hasComparableMaker = Boolean(query.maker?.trim()) && !makerMissingInLedger;
   let makerScore = 0;
   if (hasComparableMaker) {
-    makerScore = Math.max(tokenJaccard(query.maker!, entry.makerClean), jaroWinkler(query.maker!, entry.makerClean));
-    if (makerScore < 0.45) disagreements.push(`Maker differs from "${entry.makerClean}"`);
+    makerScore = tokenJaccard(query.maker!, entry.makerClean);
+    if (makerScore < 0.45) disagreements.push(`Manufacturer differs from "${entry.makerClean}"`);
   } else {
     wBatch += wMaker;
     wMaker = 0;
   }
 
-  if (hasProduct && prodScore < 0.50) {
+  if (hasProduct && prodScore < 0.45) {
     disagreements.push(`Product text differs from "${entry.product}"`);
   }
   if (skeletonExact && confusableEdits.length > 0) {
@@ -281,29 +291,41 @@ function scoreEntry(query: MatchQuery, entry: LedgerEntry): MatchCandidate {
 
   const ocrConf = query.ocrConfidence ?? 1.0;
   const expiryMatchesOrIgnored = !hasComparableExpiry || expScore === 1.0 || entry.anomalyFlags.some((f) => f.includes('INVERTED'));
-  const productStrong = !hasProduct || prodScore >= 0.80;
+  const productStrong = !hasProduct || prodScore >= 0.75;
+  const makerStrong = !hasComparableMaker || makerScore >= 0.50;
+  const bothProdAndMakerConflict =
+    hasProduct && prodScore < 0.35 && (!hasComparableMaker || makerScore < 0.35);
 
   let verdict: VerdictType = 'NOT LISTED';
-  let explanation = 'Batch and pack attributes fall below alert match thresholds.';
+  let explanation = 'Batch, product, and manufacturer fall below NSQ-listed match thresholds.';
 
-  if (batchExact && productStrong && expiryMatchesOrIgnored && ocrConf >= 0.78 && !query.qrMismatch && disagreements.length === 0) {
+  if (
+    batchExact &&
+    productStrong &&
+    makerStrong &&
+    expiryMatchesOrIgnored &&
+    ocrConf >= 0.78 &&
+    !query.qrMismatch &&
+    disagreements.length === 0
+  ) {
     verdict = 'MATCH';
-    explanation = `Confirmed batch agreement (${entry.batchRaw}) with ${entry.product}. Failed lab test: ${entry.failedTest}.`;
+    explanation = `Confirmed batch (${entry.batchRaw}), product, and manufacturer agreement with NSQ-listed entry ${entry.product}. Failed lab test: ${entry.failedTest}.`;
   } else if (
-    batchExact ||
-    skeletonExact ||
-    (editDist <= 1.5 && Math.min(qCanon.length, entry.batchCanonical.length) >= 5 && (!hasProduct || prodScore >= 0.55)) ||
-    (totalScore >= 0.72 && batchScore >= 0.75)
+    !bothProdAndMakerConflict &&
+    (batchExact ||
+      skeletonExact ||
+      (editDist <= 1.5 && Math.min(qCanon.length, entry.batchCanonical.length) >= 5 && (!hasProduct || prodScore >= 0.50)) ||
+      (totalScore >= 0.72 && batchScore >= 0.75))
   ) {
     verdict = 'NEAR MATCH';
     if (skeletonExact) {
-      explanation = `Confusable character match against ${entry.batchRaw} (${confusableEdits.map((e) => e.group).join(', ') || 'skeleton match'}). Never give an all-clear — verify visually.`;
+      explanation = `Confusable character match against NSQ-listed batch ${entry.batchRaw} (${confusableEdits.map((e) => e.group).join(', ') || 'skeleton match'}). Never give an all-clear — verify visually.`;
     } else if (ocrConf < 0.78) {
-      explanation = `Low OCR confidence (${Math.round(ocrConf * 100)}%) near listed batch ${entry.batchRaw}. Hold and inspect strip directly.`;
+      explanation = `Low OCR confidence (${Math.round(ocrConf * 100)}%) near NSQ-listed batch ${entry.batchRaw}. Hold and inspect strip directly.`;
     } else if (query.qrMismatch) {
-      explanation = `QR-vs-Printed mismatch flagged near listed batch ${entry.batchRaw}. Potential tampering or counterfeit label.`;
+      explanation = `QR-vs-Printed mismatch flagged near NSQ-listed batch ${entry.batchRaw}. Potential tampering or counterfeit label.`;
     } else {
-      explanation = `Close batch resemblance to ${entry.batchRaw} (${disagreements.join('; ') || 'partial field match'}). Inspect before dispensing.`;
+      explanation = `Close batch resemblance to NSQ-listed ${entry.batchRaw} (${disagreements.join('; ') || 'partial field match'}). Inspect before dispensing.`;
     }
   }
 

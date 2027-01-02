@@ -2,12 +2,14 @@ import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import { BrowserMultiFormatReader as BrowserReader } from '@zxing/browser';
 import { parseMessyPdfDate } from './dateNormalizer';
 import type {
+  ChannelAggregateStats,
   WorkerErrorMessage,
   WorkerRecognizeRequest,
   WorkerRecognizeResponse,
   WorkerRecognizedLine,
   WorkerStatusMessage,
 } from './paddleOcrWorker';
+import type { FoilChannelKind } from './foilPreprocess';
 
 export type ComponentKind =
   | 'product'
@@ -15,8 +17,7 @@ export type ComponentKind =
   | 'batch'
   | 'expiry'
   | 'mfg'
-  | 'maker'
-  | 'ndc';
+  | 'maker';
 
 export interface DetectedRegion {
   id: string;
@@ -40,7 +41,6 @@ export interface OcrExtractionResult {
   parsedExpiry: string | null;
   parsedMfg: string | null;
   parsedProduct: string | null;
-  parsedNdc: string | null;
   parsedMaker: string | null;
   parsedSerial: string | null;
   parsedGtin: string | null;
@@ -50,6 +50,7 @@ export interface OcrExtractionResult {
   detMs?: number;
   recMs?: number;
   rawLines?: WorkerRecognizedLine[];
+  channelSummary?: Record<FoilChannelKind, ChannelAggregateStats>;
 }
 
 let ocrWorker: Worker | null = null;
@@ -73,9 +74,10 @@ function resetPaddleWorker(): void {
 }
 
 const BOILERPLATE_LINE_RE =
-  /^(dispense\s+in|each\s+(uncoated\s+)?(capsule|tablet)|usual\s+(adult\s+)?dos|important:|keep\s+(this|all\s+medicines)|store\s+(at|protected|in)|see\s+accompanying|directed\s+by|controlled\s+room|made\s+in\s+|rx\s+only|composition|dosage:|warning|caution|manufactured\s+by|mfd\.?\s*by|excipients|sch\.?\s*h|schedule\s*h|mfg\.?\s*lic)/i;
+  /^(dispense\s+in|each\s+(uncoated\s+|film[- ]?coated\s+)?(capsule|tablet)|usual\s+(adult\s+)?dos|important:|keep\s+(this|all\s+medicines)|store\s+(at|protected|in)|see\s+accompanying|directed\s+by|controlled\s+room|made\s+in\s+|rx\s+only|composition|dosage:|warning|caution|manufactured(?:\s+in\s+\w+)?\s*by|mfd\.?(?:\s+in\s+\w+)?\s*by|marketed\s*by|excipients|sch\.?\s*h|schedule\s*h|mfg\.?\s*lic|regd\.?\s*off|trade\s*mark|m\.?l\.?\s*no)/i;
 
 const KNOWN_DRUGS = [
+  'TELMISARTAN',
   'PARACETAMOL',
   'ACETAMINOPHEN',
   'AMOXICILLIN',
@@ -85,9 +87,18 @@ const KNOWN_DRUGS = [
   'CEFADROXIL',
   'CEFIXIME',
   'METFORMIN',
+  'GLIMEPIRIDE',
+  'AMLODIPINE',
+  'METOPROLOL',
+  'ROSUVASTATIN',
+  'LOSARTAN',
+  'RABEPRAZOLE',
+  'ESOMEPRAZOLE',
+  'CLOPIDOGREL',
+  'MONTELUKAST',
+  'FEXOFENADINE',
   'PANTOPRAZOLE',
   'DOMPERIDONE',
-  'TELMISARTAN',
   'CALCIUM',
   'CHOLECALCIFEROL',
   'IBUPROFEN',
@@ -100,6 +111,37 @@ const KNOWN_DRUGS = [
   'SODIUM CHLORIDE',
 ];
 
+function extractNormalizedStrength(text: string): string | null {
+  // Prefer explicit mg/mcg/iu/ml/% units first (handling merged pharmacopeia tokens like IP40 mg)
+  const exact = text.match(/(?:^|[^A-Za-z0-9]|(?<=IP|BP|USP))(\d+(?:\.\d+)?)\s*(mg|mcg|ug|iu|ml|%)\b/i);
+  if (exact?.[1] && exact?.[2]) {
+    const unit = exact[2].toLowerCase() === 'iu' ? 'IU' : exact[2].toLowerCase();
+    return `${exact[1]} ${unit}`;
+  }
+  // Fix common foil OCR misreads of "mg": "40 G", "IP40 G", "40 mq", "40 ng", "40 mG" on oral solid dosage strips
+  const hasSolidDosageContext = /\b(?:tablets?|capsules?|tab\.?|cap\.?|ip|bp|usp)\b/i.test(text);
+  const ocrMg = text.match(/(?:^|[^A-Za-z0-9]|(?<=IP|BP|USP))(\d+(?:\.\d+)?)\s*(m[gq]|ng|rnq|[Gg])\b/);
+  if (ocrMg?.[1] && ocrMg?.[2]) {
+    const val = Number(ocrMg[1]);
+    const unitRaw = ocrMg[2];
+    if (
+      /^(?:mq|ng|rnq)$/i.test(unitRaw) ||
+      (/^[Gg]$/.test(unitRaw) && (hasSolidDosageContext || val >= 5))
+    ) {
+      return `${ocrMg[1]} mg`;
+    }
+    return `${ocrMg[1]} g`;
+  }
+  return null;
+}
+
+function isLikelyCompanyName(s: string): boolean {
+  const t = s.trim();
+  if (t.length < 4 || t.length > 68) return false;
+  if (/^(lic|no\.?|date|plot|khasra|survey|road|industrial|phase|sector|dist)/i.test(t)) return false;
+  return /[A-Za-z]{3,}/.test(t);
+}
+
 /**
  * Parses raw OCR text from a medicine bottle label, box, or blister strip into structured fields.
  */
@@ -108,7 +150,6 @@ export function parseMedicineStripText(rawText: string): {
   parsedExpiry: string | null;
   parsedMfg: string | null;
   parsedProduct: string | null;
-  parsedNdc: string | null;
   parsedMaker: string | null;
   parsedSerial: string | null;
   parsedGtin: string | null;
@@ -125,15 +166,9 @@ export function parseMedicineStripText(rawText: string): {
   let parsedExpiry: string | null = null;
   let parsedMfg: string | null = null;
   let parsedProduct: string | null = null;
-  let parsedNdc: string | null = null;
   let parsedMaker: string | null = null;
   let parsedSerial: string | null = null;
   let parsedGtin: string | null = null;
-
-  const ndcMatch = normalized.match(/\bNDC\s*[:#]?\s*(\d{4,5}[-–]\d{3,4}[-–]\d{1,2})\b/i);
-  if (ndcMatch?.[1]) {
-    parsedNdc = ndcMatch[1].replace(/–/g, '-');
-  }
 
   const gtinMatch = normalized.match(/\bGTIN\s*[:#]?\s*([A-Z0-9_\-]{6,20})/i);
   if (gtinMatch?.[1]) {
@@ -146,31 +181,39 @@ export function parseMedicineStripText(rawText: string): {
   const serMatch = normalized.match(/\b(?:SER|SERIAL)\s*[:#]?\s*([A-Z0-9_\-]{4,24})/i);
   if (serMatch?.[1]) parsedSerial = serMatch[1].trim();
 
+  // Extract company candidates from "Marketed by:" and "Manufactured [in India] by:"
+  const makerCandidates: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const sameLine = line.match(/(?:Mfd\.?\s*by|Manufactured\s*by|Marketed\s*by)\s*[:\-]?\s*(.+)/i);
-    if (sameLine) {
-      const rest = sameLine[1].trim();
-      if (rest.length >= 4 && !/^(lic|no\.?|date)/i.test(rest)) {
-        parsedMaker = rest.slice(0, 64);
-        break;
-      } else if (i + 1 < lines.length && lines[i + 1].length >= 4) {
-        parsedMaker = lines[i + 1].slice(0, 64);
-        break;
+    const headerMatch = line.match(
+      /(?:Marketed\s*by|Manufactured(?:\s+in\s+[A-Za-z]+)?\s*by|Mfd\.?(?:\s+in\s+[A-Za-z]+)?\s*by|Mfg\.?\s*by)\s*[:.\-]?\s*(.*)/i
+    );
+    if (headerMatch) {
+      const rest = (headerMatch[1] ?? '').trim();
+      if (isLikelyCompanyName(rest)) {
+        makerCandidates.push(rest.slice(0, 64));
+      } else {
+        if (i + 1 < lines.length && isLikelyCompanyName(lines[i + 1])) {
+          makerCandidates.push(lines[i + 1].slice(0, 64));
+        }
+        if (i + 2 < lines.length && isLikelyCompanyName(lines[i + 2])) {
+          makerCandidates.push(lines[i + 2].slice(0, 64));
+        }
       }
     }
   }
-  if (!parsedMaker) {
-    const companyLine = lines.find(
-      (l) =>
-        /\b(labs?\s+limited|laboratories|pharmaceuticals?|pharma\s+pvt|llc|inc\.|biologics)\b/i.test(l) &&
-        l.length <= 64
-    );
+  const suffixCompanyRe =
+    /\b(pharma(?:\s+pvt\.?)?\s+ltd\.?|pvt\.?\s*ltd\.?|labs?\s+limited|laboratories|pharmaceuticals?|overseas|remedies|healthcare|lifesciences|llc|inc\.|biologics)\b/i;
+  if (makerCandidates.length > 0) {
+    parsedMaker =
+      makerCandidates.find((c) => suffixCompanyRe.test(c)) ?? makerCandidates[0];
+  } else {
+    const companyLine = lines.find((l) => suffixCompanyRe.test(l) && l.length <= 64);
     if (companyLine) parsedMaker = companyLine;
   }
 
   const batchLabelRe =
-    /(?:B\.?\s*NO\.?|BATCH\s*(?:NO\.?|#)?|LOT\s*(?:NO\.?|#)?)\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9_\-\/]{2,20})/i;
+    /(?:B\.?\s*N[O0]1?\.?|BATCH\s*(?:NO\.?|#)?|LOT\s*(?:NO\.?|#)?)\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9_\-\/]{2,20})/i;
   const bMatch = normalized.match(batchLabelRe);
   if (bMatch?.[1] && !/^(EXP|MFG|DATE|NO|LIC)$/i.test(bMatch[1])) {
     parsedBatch = bMatch[1].toUpperCase().replace(/[^A-Z0-9_\-\/]/g, '');
@@ -201,44 +244,72 @@ export function parseMedicineStripText(rawText: string): {
   const knownHit = KNOWN_DRUGS.find((d) => upperAll.includes(d));
 
   let bestScore = -1;
+  let bestBrandLine: string | null = null;
+  let bestBrandScore = -1;
+
   for (const line of lines) {
     if (BOILERPLATE_LINE_RE.test(line)) continue;
-    if (/(?:B\.?\s*NO|BATCH|LOT|EXP|MFG|MFD|NDC|GTIN|SER|SERIAL|LIC\.?\s*NO)\s*[:#]?/i.test(line)) continue;
+    if (/(?:B\.?\s*N[O0]|BATCH|LOT|EXP|MFG|MFD|GTIN|SER|SERIAL|LIC\.?\s*NO|M\.R\.P|MRP)\s*[:#.]?/i.test(line)) {
+      continue;
+    }
+    if (suffixCompanyRe.test(line)) continue;
+
+    const clean = line.replace(/\s+/g, ' ').trim();
+    const alphaCount = (clean.match(/[A-Za-z]/g) ?? []).length;
+    if (alphaCount < 4) continue;
+
+    const isCompositionSubLine = /\b(contains|eq\.?\s*to|equivalent|colour|lake\s+of|titanium\s+dioxide|excipients\s+q\.?s)\b/i.test(
+      clean
+    );
+    const hasGenericDrugWord = knownHit ? clean.toUpperCase().includes(knownHit) : false;
+    const isConciseBrand =
+      !isCompositionSubLine &&
+      !hasGenericDrugWord &&
+      clean.length <= 28 &&
+      !/\b(tablets?|capsules?|syrup|suspension|injection|cream|drops|coated|uncoated)\b/i.test(clean) &&
+      /^[A-Za-z][A-Za-z0-9\-\s+®™*]{2,26}$/.test(clean) &&
+      (/\b[A-Z]{4,}(?:-\d{1,4})?\b/.test(clean) || /[A-Za-z]+-\d{1,4}\b/.test(clean));
+
+    if (isConciseBrand) {
+      let bScore = 8;
+      if (/^[A-Z0-9\-\s+®™]+$/.test(clean)) bScore += 4;
+      if (/-\d{1,4}\b/.test(clean)) bScore += 4;
+      if (bScore > bestBrandScore) {
+        bestBrandScore = bScore;
+        bestBrandLine = clean.replace(/[®™*]+/g, '').trim().slice(0, 64);
+      }
+    }
 
     const hasRealWord = /\b[A-Za-z]{4,}\b/.test(
-      line.replace(/\b(tablets?|capsules?|syrup|drops|suspension|injection)\b/gi, '')
+      clean.replace(/\b(tablets?|capsules?|syrup|drops|suspension|injection)\b/gi, '')
     );
     let score = 0;
-    if (knownHit && line.toUpperCase().includes(knownHit)) score += 7;
+    if (hasGenericDrugWord) score += 7;
     if (hasRealWord) score += 3;
-    if (/\b\d+\s*(mg|mcg|g|ml|%)\b/i.test(line)) score += 4;
-    if (/\b(capsules?|tablets?|syrup|suspension|injection|cream|drops|usp|ip|bp)\b/i.test(line)) {
+    if (extractNormalizedStrength(clean)) score += 4;
+    if (/\b(capsules?|tablets?|syrup|suspension|injection|cream|drops|usp|ip|bp)\b/i.test(clean)) {
       score += 3;
     }
-    if (/^[A-Z0-9\s\-\.\*\+]{5,}$/.test(line)) score += 1;
-    const alphaCount = (line.match(/[A-Za-z]/g) ?? []).length;
-    if (alphaCount < 4) continue;
-    if (line.length > 52) score -= 2;
+    if (isCompositionSubLine) score -= 5;
+    if (/^[A-Z0-9\s\-\.\*\+]{5,}$/.test(clean)) score += 1;
+    if (clean.length > 52) score -= 2;
 
     if (score > bestScore) {
       bestScore = score;
-      parsedProduct = line.replace(/\s+/g, ' ').slice(0, 64);
+      parsedProduct = clean.slice(0, 64);
     }
   }
 
-  if (knownHit && parsedProduct && !parsedProduct.toUpperCase().includes(knownHit)) {
-    const strengthMatch = normalized.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml))\b/i);
-    parsedProduct = strengthMatch ? `${knownHit} ${strengthMatch[1]}` : knownHit;
-  } else if (!parsedProduct && knownHit) {
-    const strengthMatch = normalized.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml))\b/i);
-    parsedProduct = strengthMatch ? `${knownHit} ${strengthMatch[1]}` : knownHit;
+  // Prefer crisp brand headline (e.g. "TELMIKIND-40" or "CALDIKIND") over generic composition line
+  if (bestBrandLine) {
+    parsedProduct = bestBrandLine;
+  } else if (knownHit && (!parsedProduct || !parsedProduct.toUpperCase().includes(knownHit))) {
+    parsedProduct = knownHit;
   }
 
-  if (parsedProduct && !/\b\d+\s*(mg|mcg|g|ml|%)\b/i.test(parsedProduct)) {
-    const strengthMatch = normalized.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml))\b/i);
-    if (strengthMatch?.[1]) {
-      parsedProduct = `${parsedProduct} ${strengthMatch[1]}`.trim();
-    }
+  const strengthNormalized = extractNormalizedStrength(normalized);
+  if (parsedProduct && strengthNormalized && !/\b\d+\s*(mg|mcg|ug|iu|g|ml|%)\b/i.test(parsedProduct)) {
+    parsedProduct = `${parsedProduct} (${strengthNormalized})`.slice(0, 64);
   }
 
   return {
@@ -246,7 +317,6 @@ export function parseMedicineStripText(rawText: string): {
     parsedExpiry,
     parsedMfg,
     parsedProduct,
-    parsedNdc,
     parsedMaker,
     parsedSerial,
     parsedGtin,
@@ -309,20 +379,6 @@ function buildRegionsFromWorkerLines(
         kind: 'batch',
         label: 'Batch / Lot',
         text: parsed.parsedBatch,
-        bbox: toNorm(ln),
-        confidence: ln.confidence,
-        source: 'paddle-ocr',
-      });
-      continue;
-    }
-
-    if (parsed.parsedNdc && !seenKinds.has('ndc') && lower.includes(parsed.parsedNdc.toLowerCase())) {
-      seenKinds.add('ndc');
-      regions.push({
-        id: `ocr-ndc-${i}`,
-        kind: 'ndc',
-        label: 'NDC Code',
-        text: parsed.parsedNdc,
         bbox: toNorm(ln),
         confidence: ln.confidence,
         source: 'paddle-ocr',
@@ -395,7 +451,7 @@ export async function runCanvasOcr(
   const rgbaBuffer = imageData.data.buffer.slice(0);
   const worker = getOrCreatePaddleWorker();
   const reqId = nextRequestId++;
-  const limitMs = timeoutMs ?? (ocrModelsLoaded ? 30_000 : 55_000);
+  const limitMs = timeoutMs ?? (ocrModelsLoaded ? 45_000 : 75_000);
 
   const workerResult = await new Promise<WorkerRecognizeResponse>((resolve, reject) => {
     let settled = false;
@@ -470,6 +526,7 @@ export async function runCanvasOcr(
     detMs: workerResult.detMs,
     recMs: workerResult.recMs,
     rawLines: workerResult.lines,
+    channelSummary: workerResult.channelSummary,
   };
 }
 
@@ -502,17 +559,98 @@ function cropScaledCanvas(
   sy: number,
   sw: number,
   sh: number,
-  scale = 1
+  scale = 1,
+  mode: 'raw' | 'contrast' | 'inverted' = 'raw'
 ): HTMLCanvasElement {
   const c = document.createElement('canvas');
-  c.width = Math.max(40, Math.round(sw * scale));
-  c.height = Math.max(40, Math.round(sh * scale));
+  c.width = Math.max(48, Math.round(sw * scale));
+  c.height = Math.max(48, Math.round(sh * scale));
   const ctx = c.getContext('2d');
   if (ctx) {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    if (mode !== 'raw') {
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      const d = img.data;
+      let minL = 255;
+      let maxL = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        if (l < minL) minL = l;
+        if (l > maxL) maxL = l;
+      }
+      const span = Math.max(12, maxL - minL);
+      for (let i = 0; i < d.length; i += 4) {
+        const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        let v = Math.max(0, Math.min(255, Math.round(((l - minL) / span) * 255)));
+        if (mode === 'inverted') v = 255 - v;
+        d[i] = v;
+        d[i + 1] = v;
+        d[i + 2] = v;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
   }
   return c;
+}
+
+/**
+ * Spatial 2D DataMatrix / QR candidate locator using balanced high-frequency x/y edges.
+ */
+export function locate2DCodeCandidateBoxes(
+  canvas: HTMLCanvasElement
+): Array<{ x: number; y: number; w: number; h: number }> {
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx || w < 80 || h < 80) return [];
+
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const cols = 16;
+  const rows = 16;
+  const cellW = Math.floor(w / cols);
+  const cellH = Math.floor(h / rows);
+  const scores: Array<{ x: number; y: number; w: number; h: number; score: number }> = [];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let dxSum = 0;
+      let dySum = 0;
+      let cnt = 0;
+      const y0 = r * cellH + 1;
+      const x0 = c * cellW + 1;
+      for (let y = y0; y < Math.min(h - 1, y0 + cellH - 1); y += 2) {
+        for (let x = x0; x < Math.min(w - 1, x0 + cellW - 1); x += 2) {
+          const i = (y * w + x) * 4;
+          const ir = (y * w + (x + 1)) * 4;
+          const ib = ((y + 1) * w + x) * 4;
+          const lum = 0.3 * img[i] + 0.59 * img[i + 1] + 0.11 * img[i + 2];
+          const lumR = 0.3 * img[ir] + 0.59 * img[ir + 1] + 0.11 * img[ir + 2];
+          const lumB = 0.3 * img[ib] + 0.59 * img[ib + 1] + 0.11 * img[ib + 2];
+          dxSum += Math.abs(lum - lumR);
+          dySum += Math.abs(lum - lumB);
+          cnt++;
+        }
+      }
+      const meanDx = cnt ? dxSum / cnt : 0;
+      const meanDy = cnt ? dySum / cnt : 0;
+      const minE = Math.min(meanDx, meanDy);
+      const maxE = Math.max(meanDx, meanDy, 1);
+      // 2D codes have strong high-frequency checkerboards in BOTH axes
+      if (minE > 15 && maxE / minE < 1.8) {
+        const lowerRightBonus = c >= 8 && r >= 7 ? 1.25 : 1.0;
+        scores.push({
+          x: Math.max(0, c / cols - 0.05),
+          y: Math.max(0, r / rows - 0.05),
+          w: Math.min(1, 2 / cols + 0.1),
+          h: Math.min(1, 2 / rows + 0.1),
+          score: minE * lowerRightBonus,
+        });
+      }
+    }
+  }
+
+  return scores.sort((a, b) => b.score - a.score).slice(0, 4);
 }
 
 /**
@@ -605,18 +743,20 @@ export function decodeBarcodeFromNormalizedBox(
   const sh = Math.min(canvas.height - sy, Math.ceil((box.h + 0.04) * canvas.height));
   if (sw < 24 || sh < 24) return null;
 
-  for (const scale of [2.5, 1.5]) {
-    try {
-      const crop = cropScaledCanvas(canvas, sx, sy, sw, sh, scale);
-      const res = reader.decodeFromCanvas(crop);
-      if (res?.getText()) {
-        return {
-          text: res.getText(),
-          format: BarcodeFormat[res.getBarcodeFormat()] ?? 'BARCODE',
-        };
+  for (const scale of [3.5, 2.5, 1.5]) {
+    for (const mode of ['raw', 'contrast', 'inverted'] as const) {
+      try {
+        const crop = cropScaledCanvas(canvas, sx, sy, sw, sh, scale, mode);
+        const res = reader.decodeFromCanvas(crop);
+        if (res?.getText()) {
+          return {
+            text: res.getText(),
+            format: BarcodeFormat[res.getBarcodeFormat()] ?? 'BARCODE',
+          };
+        }
+      } catch {
+        /* continue */
       }
-    } catch {
-      /* continue */
     }
   }
   return null;
@@ -624,6 +764,7 @@ export function decodeBarcodeFromNormalizedBox(
 
 /**
  * Decodes 1D/2D barcodes (UPC-A, EAN-13, Code128, QR, DataMatrix) and returns both value & bounding box.
+ * Only returns a region when a barcode or 2D code is actually decoded.
  */
 export async function decodeBarcodeFromCanvas(
   canvas: HTMLCanvasElement
@@ -632,8 +773,11 @@ export async function decodeBarcodeFromCanvas(
   const w = canvas.width;
   const h = canvas.height;
 
-  // 1. Try edge-density located barcode regions first!
-  const candidateBoxes = locateBarcodeCandidateBoxes(canvas);
+  // 1. Try 2D DataMatrix/QR checkerboard candidate boxes (especially lower-right foil codes) and 1D bar regions
+  const candidateBoxes = [
+    ...locate2DCodeCandidateBoxes(canvas),
+    ...locateBarcodeCandidateBoxes(canvas),
+  ];
   for (let i = 0; i < candidateBoxes.length; i++) {
     const box = candidateBoxes[i];
     const hit = decodeBarcodeFromNormalizedBox(canvas, box);
@@ -641,9 +785,9 @@ export async function decodeBarcodeFromCanvas(
       return {
         ...hit,
         region: {
-          id: `zx-bar-${i}`,
+          id: `zx-cand-${i}`,
           kind: 'barcode',
-          label: `${hit.format} Barcode`,
+          label: `${hit.format} Code`,
           text: hit.text,
           bbox: box,
           confidence: 0.99,
@@ -653,20 +797,22 @@ export async function decodeBarcodeFromCanvas(
     }
   }
 
-  // 2. Fallback fixed crops
-  const cropDefs: Array<{ sx: number; sy: number; sw: number; sh: number; scale: number }> = [
-    { sx: 0, sy: 0, sw: w, sh: h, scale: 1 },
-    { sx: 0, sy: 0, sw: w, sh: h, scale: w < 900 ? 2 : 1 },
-    { sx: Math.floor(w * 0.4), sy: Math.floor(h * 0.2), sw: Math.ceil(w * 0.55), sh: Math.ceil(h * 0.55), scale: 2 },
-    { sx: Math.floor(w * 0.45), sy: 0, sw: Math.ceil(w * 0.55), sh: h, scale: 2 },
-    { sx: Math.floor(w * 0.5), sy: 0, sw: Math.ceil(w * 0.5), sh: Math.ceil(h * 0.55), scale: 2 },
-    { sx: 0, sy: Math.floor(h * 0.5), sw: w, sh: Math.ceil(h * 0.5), scale: 2 },
-    { sx: 0, sy: Math.floor(h * 0.7), sw: Math.ceil(w * 0.55), sh: Math.ceil(h * 0.3), scale: 2.5 },
+  // 2. Targeted lower-right 2D code crops (upscaled 3x/4x in raw + contrast + inverted) and quadrant crops
+  const cropDefs: Array<{ sx: number; sy: number; sw: number; sh: number; scale: number; mode?: 'raw' | 'contrast' | 'inverted' }> = [
+    { sx: Math.floor(w * 0.55), sy: Math.floor(h * 0.5), sw: Math.ceil(w * 0.45), sh: Math.ceil(h * 0.5), scale: 3, mode: 'raw' },
+    { sx: Math.floor(w * 0.55), sy: Math.floor(h * 0.5), sw: Math.ceil(w * 0.45), sh: Math.ceil(h * 0.5), scale: 3.5, mode: 'contrast' },
+    { sx: Math.floor(w * 0.55), sy: Math.floor(h * 0.5), sw: Math.ceil(w * 0.45), sh: Math.ceil(h * 0.5), scale: 3.5, mode: 'inverted' },
+    { sx: Math.floor(w * 0.62), sy: Math.floor(h * 0.55), sw: Math.ceil(w * 0.36), sh: Math.ceil(h * 0.42), scale: 4, mode: 'contrast' },
+    { sx: Math.floor(w * 0.45), sy: Math.floor(h * 0.45), sw: Math.ceil(w * 0.5), sh: Math.ceil(h * 0.5), scale: 2.5, mode: 'contrast' },
+    { sx: 0, sy: 0, sw: w, sh: h, scale: 1, mode: 'raw' },
+    { sx: 0, sy: 0, sw: w, sh: h, scale: w < 900 ? 2 : 1, mode: 'contrast' },
+    { sx: 0, sy: Math.floor(h * 0.5), sw: w, sh: Math.ceil(h * 0.5), scale: 2, mode: 'raw' },
+    { sx: Math.floor(w * 0.45), sy: 0, sw: Math.ceil(w * 0.55), sh: h, scale: 2, mode: 'raw' },
   ];
 
   for (let idx = 0; idx < cropDefs.length; idx++) {
     const cd = cropDefs[idx];
-    const c = cropScaledCanvas(canvas, cd.sx, cd.sy, cd.sw, cd.sh, cd.scale);
+    const c = cropScaledCanvas(canvas, cd.sx, cd.sy, cd.sw, cd.sh, cd.scale, cd.mode ?? 'raw');
     try {
       const res = reader.decodeFromCanvas(c);
       if (res?.getText()) {
@@ -684,7 +830,7 @@ export async function decodeBarcodeFromCanvas(
           const maxX = Math.min(1, Math.max(...xs) + 0.03);
           const minY = Math.max(0, Math.min(...ys) - 0.05);
           const maxY = Math.min(1, Math.max(...ys) + 0.05);
-          bbox = { x: minX, y: minY, w: Math.max(0.08, maxX - minX), h: Math.max(0.06, maxY - minY) };
+          bbox = { x: minX, y: minY, w: Math.max(0.06, maxX - minX), h: Math.max(0.05, maxY - minY) };
         }
         const fmt = BarcodeFormat[res.getBarcodeFormat()] ?? 'BARCODE';
         return {
@@ -693,7 +839,7 @@ export async function decodeBarcodeFromCanvas(
           region: {
             id: `zx-crop-${idx}`,
             kind: 'barcode',
-            label: `${fmt} Barcode`,
+            label: `${fmt} Code`,
             text: res.getText(),
             bbox,
             confidence: 0.99,

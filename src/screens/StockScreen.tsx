@@ -175,8 +175,8 @@ export const StockScreen: React.FC<StockScreenProps> = ({
         <div>
           <h1 className="page-title">My Shop Stock &amp; Returns</h1>
           <p className="page-subtitle">
-            Save medicines you carry in stock. Whenever the recall list updates, every batch here is checked automatically
-            and return paperwork is generated for recalled items.
+            Save medicines you carry in stock. Whenever the NSQ list updates, every batch here is checked automatically
+            and return paperwork is generated for NSQ-listed items.
           </p>
         </div>
         <div className="font-mono" style={{ fontSize: '13px', color: hitCount > 0 ? 'var(--match-fg)' : 'var(--teal)' }}>

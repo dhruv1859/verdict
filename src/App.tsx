@@ -357,7 +357,7 @@ export function App() {
         </div>
 
         <div className="topbar-center-meta font-mono">
-          {activeNavTitle} · {ledger.length} recalled batches · {isOnline ? 'PP-OCRv4 Offline Ready' : 'Offline Airplane Mode'}
+          {activeNavTitle} · {ledger.length} NSQ-listed batches · {isOnline ? 'PP-OCRv4 Offline Ready' : 'Offline Airplane Mode'}
         </div>
 
         <div className="topbar-controls">

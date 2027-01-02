@@ -132,7 +132,7 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
     if (!previewParsed) return;
     onMergeCleanEntries(previewParsed.cleanEntries, previewParsed.driftRows);
     setImportMsg(
-      `Added ${previewParsed.cleanEntries.length} recalled batch(es) to the database. ${
+      `Added ${previewParsed.cleanEntries.length} NSQ-listed batch(es) to the database. ${
         previewParsed.driftRows.length > 0
           ? `${previewParsed.driftRows.length} unclear row(s) saved below for manual review.`
           : ''
@@ -169,7 +169,7 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
         <div>
           <h1 className="page-title">Recall List &amp; Coverage Map</h1>
           <p className="page-subtitle">
-            Browse the {ledger.length} recalled batches stored offline on your device, import any downloaded CDSCO / State
+            Browse the {ledger.length} NSQ-listed batches stored offline on your device, import any downloaded CDSCO / State
             NSQ PDF or CSV, and check which states actually reported data.
           </p>
         </div>
@@ -460,7 +460,7 @@ export const RecallListScreen: React.FC<RecallListScreenProps> = ({
                 </div>
               ) : (
                 <div className="font-mono" style={{ fontSize: '13px', color: 'var(--teal)' }}>
-                  {stateCounts.get(selectedState) ?? 0} recalled batch(es) reported from {selectedState}.
+                  {stateCounts.get(selectedState) ?? 0} NSQ-listed batch(es) reported from {selectedState}.
                 </div>
               )}
             </div>

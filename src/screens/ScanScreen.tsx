@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Flashlight,
-  Globe,
   HeartHandshake,
   Loader2,
   Play,
@@ -24,13 +23,11 @@ import { OpticalQualityReport, processBlisterCanvas } from '../engines/canvasOpt
 import { toBatchCanonical } from '../engines/dateNormalizer';
 import { matchAgainstLedger } from '../engines/fuzzyMatcher';
 import { parseGs1AndCompare } from '../engines/gs1Parser';
-import { LiveLookupResult, lookupLiveDrugAndRecalls, upcToProductNdcCandidates } from '../engines/liveLookup';
 import {
   ComponentKind,
   decodeBarcodeFromCanvas,
   DetectedRegion,
   getZxingReader,
-  locateBarcodeCandidateBoxes,
   OcrExtractionResult,
   runCanvasOcr,
 } from '../engines/ocrEngine';
@@ -100,7 +97,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const [product, setProduct] = useState('');
   const [expiry, setExpiry] = useState('');
   const [mfg, setMfg] = useState('');
-  const [ndc, setNdc] = useState('');
   const [maker, setMaker] = useState('');
   const [qrInput, setQrInput] = useState('');
   const [barcodeFormat, setBarcodeFormat] = useState('');
@@ -127,10 +123,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const [ocrError, setOcrError] = useState('');
   const [ocrResult, setOcrResult] = useState<OcrExtractionResult | null>(null);
   const [barcodeStatus, setBarcodeStatus] = useState('');
-
-  // Real Live Online Verification (OpenFDA + RxNorm)
-  const [liveLookupBusy, setLiveLookupBusy] = useState(false);
-  const [liveLookup, setLiveLookup] = useState<LiveLookupResult | null>(null);
 
   // Spatial bounding-box detections
   const [detectedRegions, setDetectedRegions] = useState<DetectedRegion[]>([]);
@@ -223,41 +215,11 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     }
   }, [effectiveBatch, result.latencyMs, onRecordLatency]);
 
-  const triggerLiveLookup = async (params: {
-    ndc?: string | null;
-    barcode?: string | null;
-    productName?: string | null;
-    batch?: string | null;
-  }) => {
-    if (!params.ndc && !params.barcode && !params.productName && !params.batch) return;
-    setLiveLookupBusy(true);
-    try {
-      const live = await lookupLiveDrugAndRecalls(params);
-      setLiveLookup(live);
-      // Auto-enrich blank product/maker from real OpenFDA NDC record if OCR missed the brand line
-      if (live.drugIdentity) {
-        if (!params.productName && live.drugIdentity.brandName) {
-          setProduct(
-            live.drugIdentity.strength
-              ? `${live.drugIdentity.brandName} (${live.drugIdentity.strength})`
-              : live.drugIdentity.brandName
-          );
-        }
-        if (live.drugIdentity.manufacturer && !maker) {
-          setMaker(live.drugIdentity.manufacturer);
-        }
-      }
-    } finally {
-      setLiveLookupBusy(false);
-    }
-  };
-
   const resetAllInputs = () => {
     setBatch('');
     setProduct('');
     setExpiry('');
     setMfg('');
-    setNdc('');
     setMaker('');
     setQrInput('');
     setBarcodeFormat('');
@@ -265,7 +227,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     setOcrError('');
     setBarcodeStatus('');
     setOcrResult(null);
-    setLiveLookup(null);
     setQuarantineFeedback('');
     setDetectedRegions([]);
     setHighlightedRegionId(null);
@@ -284,47 +245,25 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     let detectedFmt = '';
     const collectedRegions: DetectedRegion[] = [];
 
-    // 1. Decode 1D/2D barcode directly from full-res image (fallback to preview boxes)
+    // 1. Decode 1D/2D barcode/DataMatrix directly from full-res image (only add box if actually decoded)
     const codeHit = await decodeBarcodeFromCanvas(ocrSourceCanvas);
     if (codeHit) {
       detectedCode = codeHit.text;
       detectedFmt = codeHit.format;
       if (codeHit.region) collectedRegions.push(codeHit.region);
-    } else {
-      // Even if foil glare obscured bar widths, mark candidate barcode box if edge-density found one
-      const barCands = locateBarcodeCandidateBoxes(rawCanvasRef.current);
-      if (barCands.length > 0) {
-        collectedRegions.push({
-          id: 'cand-bar-0',
-          kind: 'barcode',
-          label: 'Barcode Region',
-          text: 'Detected barcode area',
-          bbox: barCands[0],
-          confidence: 0.7,
-          source: 'barcode-detector',
-        });
-      }
     }
     setDetectedRegions([...collectedRegions]);
 
     let nextQr = detectedCode;
     let nextBatch = '';
     let nextExpiry = '';
-    let nextNdc = '';
 
     if (detectedCode) {
       setQrInput(detectedCode);
       setBarcodeFormat(detectedFmt);
       const is1DNumeric = /^\d{8,14}$/.test(detectedCode.trim());
       if (is1DNumeric) {
-        const ndcCands = upcToProductNdcCandidates(detectedCode);
-        if (ndcCands.length > 0) {
-          nextNdc = ndcCands[0];
-          setNdc(nextNdc);
-          setBarcodeStatus(`${detectedFmt} decoded: ${detectedCode} (FDA NDC ${nextNdc}-xx)`);
-        } else {
-          setBarcodeStatus(`${detectedFmt} retail barcode decoded: ${detectedCode}`);
-        }
+        setBarcodeStatus(`${detectedFmt} barcode decoded: ${detectedCode}`);
       } else {
         setBarcodeStatus(`${detectedFmt || '2D'} code decoded: ${detectedCode.slice(0, 48)}${detectedCode.length > 48 ? '…' : ''}`);
         const parsed = parseGs1AndCompare(detectedCode);
@@ -342,9 +281,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     }
 
     if (!autoRunOcr) {
-      if (nextNdc || nextQr || nextBatch) {
-        void triggerLiveLookup({ ndc: nextNdc || null, barcode: nextQr || null, batch: nextBatch || null });
-      }
       return;
     }
 
@@ -377,10 +313,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         setExpiry(res.parsedExpiry);
       }
       if (res.parsedMfg) setMfg(res.parsedMfg);
-      if (res.parsedNdc) {
-        nextNdc = res.parsedNdc;
-        setNdc(res.parsedNdc);
-      }
       if (res.parsedMaker) setMaker(res.parsedMaker);
       if (res.parsedProduct) setProduct(res.parsedProduct);
       if (res.parsedGtin && !nextQr) {
@@ -399,7 +331,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
       const summaryBits: string[] = [];
       if (res.parsedProduct) summaryBits.push(`Medicine: ${res.parsedProduct}`);
-      if (res.parsedNdc) summaryBits.push(`NDC ${res.parsedNdc}`);
+      if (res.parsedMaker) summaryBits.push(`Maker: ${res.parsedMaker}`);
       if (res.parsedBatch) summaryBits.push(`Batch/Lot ${res.parsedBatch}`);
       const timingTag =
         res.detMs != null && res.recMs != null
@@ -410,21 +342,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
           ? `PP-OCRv4 read in ${timingTag} (${Math.round(res.confidence * 100)}% conf) — ${summaryBits.join(' · ')}`
           : `PP-OCRv4 finished in ${timingTag} (${res.rawLines?.length ?? 0} text lines) — see raw output below.`
       );
-
-      void triggerLiveLookup({
-        ndc: res.parsedNdc || nextNdc || null,
-        barcode: nextQr || null,
-        productName: res.parsedProduct || null,
-        batch: res.parsedBatch || nextBatch || null,
-      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bundled PP-OCRv4 worker failed.';
       setOcrError(msg);
       setOcrStatus('');
-      void triggerLiveLookup({
-        ndc: nextNdc || null,
-        barcode: nextQr || null,
-      });
     } finally {
       setOcrRunning(false);
     }
@@ -523,15 +444,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               const txt = res.getText();
               setQrInput(txt);
               setBarcodeStatus(`Live barcode read: ${txt.slice(0, 44)}`);
-              if (/^\d{8,14}$/.test(txt)) {
-                const cands = upcToProductNdcCandidates(txt);
-                if (cands[0]) setNdc(cands[0]);
-                void triggerLiveLookup({ barcode: txt, ndc: cands[0] ?? null });
-              } else {
+              if (!/^\d{8,14}$/.test(txt)) {
                 const parsed = parseGs1AndCompare(txt);
                 if (parsed.batch) setBatch(parsed.batch);
                 if (parsed.expiryISO) setExpiry(parsed.expiryISO);
-                void triggerLiveLookup({ barcode: txt, batch: parsed.batch });
               }
             }
           });
@@ -722,7 +638,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   };
 
   const handleLogQuarantine = () => {
-    const labelRef = effectiveBatch || ndc || qrInput;
+    const labelRef = effectiveBatch || qrInput;
     if (!labelRef && !product) return;
     onAddQuarantine({
       batchRaw: labelRef || '(no batch)',
@@ -766,21 +682,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     result.topCandidate?.entry.category === 'saline_iv' ||
     /syrup|susp|drop|saline/i.test(product);
 
-  const productMatchesInLedger = useMemo(() => {
-    const term = (product || liveLookup?.drugIdentity?.genericName || '').toLowerCase();
-    const keywords = term
-      .replace(/\b(tablets?|capsules?|syrup|suspension|injection|usp|ip|bp|oral)\b/gi, ' ')
-      .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 4);
-    if (keywords.length === 0) return [];
-    return ledger.filter((e) => {
-      const hay = `${e.product} ${e.genericName}`.toLowerCase();
-      return keywords.some((kw) => hay.includes(kw));
-    });
-  }, [product, liveLookup, ledger]);
-
   const hasAnyScanData = Boolean(
-    hasImageLoaded || effectiveBatch || product || expiry || ndc || maker || qrInput || ocrResult || liveLookup
+    hasImageLoaded || effectiveBatch || product || expiry || maker || qrInput || ocrResult
   );
 
   return (
@@ -981,7 +884,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                             expiry: '#a66306',
                             mfg: '#a66306',
                             maker: '#0f766e',
-                            ndc: '#2563eb',
                           };
                           const col = colorMap[reg.kind] ?? '#08404b';
                           const active = highlightedRegionId === reg.id;
@@ -1091,8 +993,33 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                 {ocrResult?.rawText && (
                   <details style={{ marginTop: '8px', fontSize: '12.5px' }}>
                     <summary style={{ cursor: 'pointer', color: 'var(--teal)', fontWeight: 600 }}>
-                      View full raw text read from image ({Math.round(ocrResult.confidence * 100)}% confidence)
+                      View full raw text &amp; channel comparison ({Math.round(ocrResult.confidence * 100)}% confidence)
                     </summary>
+                    {ocrResult.channelSummary && (
+                      <div
+                        className="font-mono"
+                        style={{
+                          marginTop: '6px',
+                          padding: '7px 8px',
+                          background: 'var(--canvas)',
+                          border: '1px solid var(--border)',
+                          borderRadius: '4px',
+                          fontSize: '11px',
+                          display: 'grid',
+                          gap: '4px',
+                        }}
+                      >
+                        {(['original', 'greyscale', 'purple-ink'] as const).map((ch) => {
+                          const s = ocrResult.channelSummary![ch];
+                          return (
+                            <div key={ch}>
+                              <strong>{ch}:</strong> {s.linesWon} won · avg {Math.round(s.avgConfidence * 100)}%
+                              {s.batchLikeHits.length > 0 ? ` · stamp hits: ${s.batchLikeHits.join(', ')}` : ''}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     <pre
                       className="font-mono"
                       style={{
@@ -1107,7 +1034,14 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                         overflowY: 'auto',
                       }}
                     >
-                      {ocrResult.rawText}
+                      {ocrResult.rawLines && ocrResult.rawLines.length > 0
+                        ? ocrResult.rawLines
+                            .map(
+                              (l) =>
+                                `[${l.bestChannel} @ ${l.bestAngle}° · ${Math.round(l.confidence * 100)}%] ${l.text}`
+                            )
+                            .join('\n')
+                        : ocrResult.rawText}
                     </pre>
                   </details>
                 )}
@@ -1125,24 +1059,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
                 <h2 style={{ margin: 0, fontSize: '1.1rem' }}>2 · Extracted &amp; Editable Details</h2>
                 <div style={{ display: 'flex', gap: '6px' }}>
-                  {(product || batch || ndc || qrInput) && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={liveLookupBusy}
-                      onClick={() =>
-                        void triggerLiveLookup({
-                          ndc: ndc || null,
-                          barcode: qrInput || null,
-                          productName: product || null,
-                          batch: batch || null,
-                        })
-                      }
-                    >
-                      <Globe size={13} /> {liveLookupBusy ? 'Searching…' : 'Check Online'}
-                    </button>
-                  )}
-                  {(batch || product || expiry || ndc || maker || qrInput || hasImageLoaded) && (
+                  {(batch || product || expiry || maker || qrInput || hasImageLoaded) && (
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -1171,30 +1088,17 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   />
                 </label>
 
-                <div className="grid-2" style={{ gap: '8px' }}>
-                  <label>
-                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
-                      BATCH / LOT NUMBER
-                    </span>
-                    <input
-                      className="input font-mono"
-                      value={batch}
-                      onChange={(e) => setBatch(e.target.value)}
-                      placeholder="e.g. MT-25D55 or LOT"
-                    />
-                  </label>
-                  <label>
-                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
-                      NDC / PRODUCT CODE
-                    </span>
-                    <input
-                      className="input font-mono"
-                      value={ndc}
-                      onChange={(e) => setNdc(e.target.value)}
-                      placeholder="e.g. 81964-350-98"
-                    />
-                  </label>
-                </div>
+                <label>
+                  <span className="font-mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                    BATCH / LOT NUMBER
+                  </span>
+                  <input
+                    className="input font-mono"
+                    value={batch}
+                    onChange={(e) => setBatch(e.target.value)}
+                    placeholder="e.g. MT-25D55 or LOT"
+                  />
+                </label>
 
                 <div className="grid-3" style={{ gap: '8px' }}>
                   <label>
@@ -1253,9 +1157,9 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               <div className="panel" style={{ padding: '28px 22px' }}>
                 <h2 style={{ marginBottom: '8px', fontSize: '1.2rem' }}>Upload a Photo or Scan a Barcode</h2>
                 <p style={{ margin: '0 0 12px', color: 'var(--ink-muted)' }}>
-                  Upload a picture of any medicine bottle, box, or foil strip on the left. The app will read the label
-                  text and barcode locally, identify the medicine, and check both your offline recall database and live
-                  online drug recall records.
+                  Upload a picture of any medicine bottle, box, or foil strip on the left. The app reads the label
+                  text and 1D/2D barcode completely offline and matches batch, product, and manufacturer against your
+                  local NSQ-listed CDSCO database.
                 </p>
                 <p style={{ margin: 0, fontSize: '12px', color: 'var(--ink-muted)' }}>
                   Note: Decision-support aid referencing public CDSCO alerts. Always inspect the physical foil seal,
@@ -1270,17 +1174,11 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   <div style={{ display: 'grid', gap: '6px', fontSize: '13.5px' }}>
                     <div>
                       <strong>Medicine:</strong>{' '}
-                      {product || liveLookup?.drugIdentity?.brandName || <span style={{ color: 'var(--ink-muted)' }}>Not identified yet</span>}
+                      {product || <span style={{ color: 'var(--ink-muted)' }}>Not identified yet</span>}
                     </div>
-                    {liveLookup?.drugIdentity && (
-                      <div style={{ fontSize: '12.5px', color: 'var(--teal)' }}>
-                        Verified via {liveLookup.drugIdentity.source}: <strong>{liveLookup.drugIdentity.genericName}</strong>
-                        {liveLookup.drugIdentity.dosageForm ? ` · ${liveLookup.drugIdentity.dosageForm}` : ''}
-                      </div>
-                    )}
                     <div>
                       <strong>Manufacturer:</strong>{' '}
-                      {maker || liveLookup?.drugIdentity?.manufacturer || <span style={{ color: 'var(--ink-muted)' }}>Not detected</span>}
+                      {maker || <span style={{ color: 'var(--ink-muted)' }}>Not detected</span>}
                     </div>
                     <div className="font-mono" style={{ fontSize: '12.5px' }}>
                       <strong>Batch / Lot:</strong>{' '}
@@ -1288,61 +1186,42 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                         effectiveBatch
                       ) : (
                         <span style={{ color: 'var(--near-fg)', fontFamily: 'var(--font-sans)' }}>
-                          Not visible on this label/side — check the bottle cap/crimp or enter manually to match a specific batch.
+                          Not read from this side — scan the side with B.No. or enter manually.
                         </span>
                       )}
                     </div>
-                    {(ndc || qrInput || expiry) && (
+                    {(qrInput || expiry) && (
                       <div className="font-mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                        {ndc ? `NDC: ${ndc}  ` : ''}
-                        {qrInput ? `· Barcode: ${qrInput}  ` : ''}
+                        {qrInput ? `Barcode: ${qrInput}  ` : ''}
                         {expiry ? `· Exp: ${expiry}` : ''}
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* Card B: Offline Recall Ledger Check (Slide 2 & 9: NOT LISTED never means safe) */}
+                {/* Card B: Offline NSQ Ledger Check */}
                 {!effectiveBatch && result.forensicFlags.length === 0 ? (
-                  <div className={`verdict-box ${productMatchesInLedger.length > 0 ? 'is-near' : 'is-unlisted'}`}>
+                  <div className="verdict-box is-unlisted">
                     <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-                      <span className={`verdict-pill ${productMatchesInLedger.length > 0 ? 'verdict-near' : 'verdict-unlisted'}`}>
-                        {productMatchesInLedger.length > 0
-                          ? `CAUTION · ${productMatchesInLedger.length} RECALLED BATCH(ES) FOR THIS MEDICINE`
-                          : 'NOT LISTED (NO BATCH CHECKED)'}
+                      <span className="verdict-pill verdict-unlisted">
+                        NOT CHECKED
                       </span>
                       <span className="font-mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                        Offline Ledger ({ledger.length} entries)
+                        Offline Ledger ({ledger.length} NSQ-listed entries)
                       </span>
                     </div>
 
-                    {productMatchesInLedger.length > 0 ? (
-                      <div style={{ fontSize: '13.5px' }}>
-                        <p style={{ margin: '0 0 8px' }}>
-                          Your local CDSCO recall list has <strong>{productMatchesInLedger.length} recalled batch(es)</strong>{' '}
-                          matching <strong>{product || liveLookup?.drugIdentity?.genericName}</strong> (such as{' '}
-                          <span className="font-mono">
-                            {productMatchesInLedger.slice(0, 3).map((m) => m.batchRaw).join(', ')}
-                          </span>
-                          ). Enter the Batch / Lot number on the left to verify whether your pack is affected.
-                        </p>
-                      </div>
-                    ) : (
-                      <div style={{ fontSize: '13.5px' }}>
-                        <p style={{ margin: '0 0 6px' }}>
-                          <strong>NOT LISTED never means safe.</strong>{' '}
-                          {product
-                            ? `0 recalled batches matched "${product}" in your loaded alert data`
-                            : 'No batch number entered yet'}
-                          {' '}({coverage.reportingStates.length}/{coverage.totalStatesUTs} states reporting ·{' '}
-                          {coverage.silentStates.length} states silent).
-                        </p>
-                        <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                          A missing listing is never a green light. Flip the strip/box to the crimped edge or back and
-                          enter the Batch / Lot number, and verify the seal and manufacturer licence.
-                        </p>
-                      </div>
-                    )}
+                    <div style={{ fontSize: '13.5px' }}>
+                      <p style={{ margin: '0 0 6px' }}>
+                        <strong>Scan the side with B.No.</strong> No batch number was read from this side yet, so this pack
+                        cannot be cleared against the {ledger.length} NSQ-listed entries ({coverage.reportingStates.length}/
+                        {coverage.totalStatesUTs} states reporting · {coverage.silentStates.length} states silent).
+                      </p>
+                      <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--ink-muted)' }}>
+                        Flip the strip/box to the crimped edge or printed batch stamp and rescan, or enter the Batch / Lot
+                        number on the left.
+                      </p>
+                    </div>
                   </div>
                 ) : (
                   <div className={`verdict-box ${verdictBoxClass}`}>
@@ -1384,8 +1263,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                         <p style={{ margin: '0 0 10px', fontSize: '14px' }}>
                           {roleMode === 'Caregiver'
                             ? result.verdict === 'MATCH'
-                              ? 'This batch failed government lab testing. Do not take or give this medicine.'
-                              : 'Your batch number looks close to a recalled batch. Double-check with your pharmacist.'
+                              ? 'This batch failed government lab testing (NSQ-listed). Do not take or give this medicine.'
+                              : 'Your batch number looks close to an NSQ-listed batch. Double-check with your pharmacist.'
                             : result.topCandidate.explanation}
                         </p>
                         <div className="panel-muted" style={{ padding: '8px 10px', fontSize: '13px', marginBottom: '10px' }}>
@@ -1490,56 +1369,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   </div>
                 )}
 
-                {/* Card C: Live Online Drug & Recall Lookup (OpenFDA + RxNorm) */}
-                <div className="panel">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <h3 style={{ margin: 0, fontSize: '1rem' }}>
-                      <Globe size={15} style={{ verticalAlign: 'text-bottom', marginRight: '6px', color: 'var(--teal)' }} />
-                      Live Online Verification (OpenFDA &amp; RxNorm)
-                    </h3>
-                    {liveLookupBusy && <Loader2 size={15} />}
-                  </div>
-
-                  {!liveLookup && !liveLookupBusy && (
-                    <p style={{ margin: 0, fontSize: '13px', color: 'var(--ink-muted)' }}>
-                      Click <strong>Check Online</strong> on the left to query live FDA drug identity &amp; recall enforcement records.
-                    </p>
-                  )}
-
-                  {liveLookup && (
-                    <div style={{ fontSize: '13px', display: 'grid', gap: '8px' }}>
-                      <div className="font-mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                        {liveLookup.querySummary}
-                      </div>
-
-                      {liveLookup.recalls.length === 0 ? (
-                        <div className="panel-muted" style={{ fontSize: '13px' }}>
-                          0 matching recall enforcement reports returned for this query in the live OpenFDA database.
-                        </div>
-                      ) : (
-                        <div style={{ display: 'grid', gap: '8px' }}>
-                          <div style={{ fontWeight: 600, color: 'var(--near-fg)' }}>
-                            {liveLookup.recalls.length} related FDA recall report(s) found for this drug/NDC (compare lot numbers below):
-                          </div>
-                          {liveLookup.recalls.map((r) => (
-                            <div key={r.recallNumber} className="panel-muted" style={{ padding: '8px 10px', fontSize: '12.5px' }}>
-                              <div className="font-mono" style={{ fontSize: '11.5px', color: 'var(--teal)', fontWeight: 600 }}>
-                                {r.recallNumber} · {r.classification} · {r.status} · {r.recallInitiationDate}
-                              </div>
-                              <div><strong>{r.recallingFirm}</strong></div>
-                              <div style={{ marginTop: '3px' }}>{r.reasonForRecall}</div>
-                              {r.codeInfo && (
-                                <div className="font-mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)', marginTop: '3px' }}>
-                                  Recalled lots: {r.codeInfo}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
               </>
             )}
 
@@ -1700,7 +1529,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
             {sweepTray.length === 0 ? (
               <div className="panel-muted" style={{ textAlign: 'center', padding: '28px 16px', color: 'var(--ink-muted)' }}>
-                No recalled items flagged yet. Point the camera at barcodes/labels or run the sample shelf.
+                No NSQ-listed items flagged yet. Point the camera at barcodes/labels or run the sample shelf.
               </div>
             ) : (
               <div style={{ display: 'grid', gap: '10px' }}>
