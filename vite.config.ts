@@ -3,6 +3,9 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
+  worker: {
+    format: 'es',
+  },
   server: {
     proxy: {
       '/api': {
@@ -27,6 +30,10 @@ export default defineConfig({
         'artwork/*.jpg',
         'datasets/synthetic-packs/*.png',
         'datasets/synthetic-packs/*.json',
+        'ocr/models/*.onnx',
+        'ocr/models/*.txt',
+        'ocr/ort/*.wasm',
+        'ocr/ort/*.mjs',
       ],
       manifest: {
         id: '/',
@@ -61,23 +68,10 @@ export default defineConfig({
         ],
       },
       workbox: {
-        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-        globPatterns: ['**/*.{js,mjs,css,html,svg,png,jpg,json,woff2}'],
+        maximumFileSizeToCacheInBytes: 25 * 1024 * 1024,
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,jpg,json,woff2,onnx,wasm,txt}'],
+        globIgnores: ['**/assets/ort-wasm-*.wasm'],
         runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'tesseract-ocr-cache',
-              expiration: {
-                maxEntries: 20,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
           {
             urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/i,
             handler: 'CacheFirst',

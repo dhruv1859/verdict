@@ -9,14 +9,12 @@ import {
   Flashlight,
   Globe,
   HeartHandshake,
-  KeyRound,
   Loader2,
   Play,
   RotateCcw,
   ScanText,
   Send,
   ShieldAlert,
-  Sparkles,
   Upload,
   Volume2,
   VolumeX,
@@ -30,7 +28,6 @@ import { LiveLookupResult, lookupLiveDrugAndRecalls, upcToProductNdcCandidates }
 import {
   ComponentKind,
   decodeBarcodeFromCanvas,
-  decodeBarcodeFromNormalizedBox,
   DetectedRegion,
   getZxingReader,
   locateBarcodeCandidateBoxes,
@@ -45,7 +42,6 @@ import {
   RoleMode,
   VerdictType,
 } from '../engines/types';
-import { analyzeMedicinePhotoWithGemini, getSavedGeminiKey, saveGeminiKey } from '../engines/visionAi';
 import {
   buildSpokenVerdictScript,
   speakVerdict,
@@ -111,11 +107,11 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const [ocrConf, setOcrConf] = useState(0.92);
 
   // Camera, Optical & Real OCR state
+  const fullResCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rawCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const procCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const zxingControlsRef = useRef<IScannerControls | null>(null);
-  const originalImageBlobRef = useRef<Blob | null>(null);
 
   const [hasImageLoaded, setHasImageLoaded] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
@@ -128,6 +124,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
   const [ocrRunning, setOcrRunning] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('');
+  const [ocrError, setOcrError] = useState('');
   const [ocrResult, setOcrResult] = useState<OcrExtractionResult | null>(null);
   const [barcodeStatus, setBarcodeStatus] = useState('');
 
@@ -135,15 +132,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const [liveLookupBusy, setLiveLookupBusy] = useState(false);
   const [liveLookup, setLiveLookup] = useState<LiveLookupResult | null>(null);
 
-  // Spatial bounding-box detections (YOLO-style visual boxes over strip/box)
+  // Spatial bounding-box detections
   const [detectedRegions, setDetectedRegions] = useState<DetectedRegion[]>([]);
   const [showBoxes, setShowBoxes] = useState(true);
   const [highlightedRegionId, setHighlightedRegionId] = useState<string | null>(null);
-
-  // Optional Gemini Vision API key (stored locally in browser)
-  const [geminiKey, setGeminiKey] = useState(() => getSavedGeminiKey());
-  const [showKeyPrompt, setShowKeyPrompt] = useState(false);
-  const [ocrWeakHint, setOcrWeakHint] = useState(false);
 
   // Voice & actions
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -270,17 +262,18 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     setQrInput('');
     setBarcodeFormat('');
     setOcrStatus('');
+    setOcrError('');
     setBarcodeStatus('');
     setOcrResult(null);
     setLiveLookup(null);
     setQuarantineFeedback('');
-    setOcrWeakHint(false);
     setDetectedRegions([]);
     setHighlightedRegionId(null);
   };
 
   const runImageAnalysis = async (autoRunOcr = true) => {
     if (!rawCanvasRef.current || !procCanvasRef.current) return;
+    const ocrSourceCanvas = fullResCanvasRef.current ?? rawCanvasRef.current;
     const report = processBlisterCanvas(rawCanvasRef.current, procCanvasRef.current, {
       suppressGlare,
       thickenDotMatrix: thickenDots,
@@ -291,8 +284,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     let detectedFmt = '';
     const collectedRegions: DetectedRegion[] = [];
 
-    // 1. Decode 1D/2D barcode directly from crisp raw canvas (using edge-density boxes + regions)
-    const codeHit = await decodeBarcodeFromCanvas(rawCanvasRef.current);
+    // 1. Decode 1D/2D barcode directly from full-res image (fallback to preview boxes)
+    const codeHit = await decodeBarcodeFromCanvas(ocrSourceCanvas);
     if (codeHit) {
       detectedCode = codeHit.text;
       detectedFmt = codeHit.format;
@@ -356,206 +349,22 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     }
 
     setOcrRunning(true);
+    setOcrError('');
     setOcrResult(null);
-    setOcrWeakHint(false);
 
-    // 2A. Try Local Offline Python PaddleOCR (RapidOCR ONNX) + OpenCV BarcodeDetector first!
+    // 2. Pure local offline bundled PaddleOCR PP-OCRv4 ONNX Worker on full-resolution image
     try {
-      const blob =
-        originalImageBlobRef.current ??
-        (await new Promise<Blob | null>((resolve) =>
-          rawCanvasRef.current!.toBlob((b) => resolve(b), 'image/jpeg', 0.96)
-        ));
-      if (blob) {
-        setOcrStatus('Reading label & barcodes with local PaddleOCR engine…');
-        const fd = new FormData();
-        fd.append('file', blob, 'scan.jpg');
-        const pyRes = await fetch('/api/ocr', { method: 'POST', body: fd });
-        if (pyRes.ok) {
-          const pyData = (await pyRes.json()) as {
-            engine: string;
-            barcodeText: string | null;
-            barcodeFormat: string | null;
-            rawText: string;
-            confidence: number;
-            parsedProduct: string | null;
-            parsedBatch: string | null;
-            parsedExpiry: string | null;
-            parsedMfg: string | null;
-            parsedNdc: string | null;
-            parsedMaker: string | null;
-            parsedSerial: string | null;
-            parsedGtin: string | null;
-            regions: DetectedRegion[];
-            elapsedMs: number;
-          };
-
-          if (pyData.parsedProduct) setProduct(pyData.parsedProduct);
-          if (pyData.parsedBatch && !nextBatch) {
-            nextBatch = pyData.parsedBatch;
-            setBatch(pyData.parsedBatch);
-          }
-          if (pyData.parsedExpiry && !nextExpiry) {
-            nextExpiry = pyData.parsedExpiry;
-            setExpiry(pyData.parsedExpiry);
-          }
-          if (pyData.parsedMfg) setMfg(pyData.parsedMfg);
-          if (pyData.parsedNdc && !nextNdc) {
-            nextNdc = pyData.parsedNdc;
-            setNdc(pyData.parsedNdc);
-          }
-          if (pyData.parsedMaker) setMaker(pyData.parsedMaker);
-
-          let finalBarcode = pyData.barcodeText || nextQr;
-          let finalBarcodeFmt = pyData.barcodeFormat || detectedFmt;
-
-          // If backend located a barcode box without decoding digits, try ZXing on that tight crop!
-          const barBox = pyData.regions.find((r) => r.kind === 'barcode');
-          if (!finalBarcode && barBox) {
-            const zHit = decodeBarcodeFromNormalizedBox(rawCanvasRef.current, barBox.bbox);
-            if (zHit) {
-              finalBarcode = zHit.text;
-              finalBarcodeFmt = zHit.format;
-            }
-          }
-
-          if (finalBarcode) {
-            nextQr = finalBarcode;
-            setQrInput(finalBarcode);
-            setBarcodeFormat(finalBarcodeFmt || 'BARCODE');
-            const cands = upcToProductNdcCandidates(finalBarcode);
-            if (cands[0] && !nextNdc) {
-              nextNdc = cands[0];
-              setNdc(cands[0]);
-            }
-            setBarcodeStatus(`${finalBarcodeFmt || 'Barcode'} decoded: ${finalBarcode}`);
-          }
-
-          const mergedPyRegions = pyData.regions.length > 0 ? pyData.regions : collectedRegions;
-          setDetectedRegions(mergedPyRegions);
-          setOcrResult({
-            rawText: pyData.rawText,
-            confidence: pyData.confidence,
-            parsedBatch: pyData.parsedBatch,
-            parsedExpiry: pyData.parsedExpiry,
-            parsedMfg: pyData.parsedMfg,
-            parsedProduct: pyData.parsedProduct,
-            parsedNdc: pyData.parsedNdc,
-            parsedMaker: pyData.parsedMaker,
-            parsedSerial: pyData.parsedSerial,
-            parsedGtin: pyData.parsedGtin,
-            regions: mergedPyRegions,
-            elapsedMs: pyData.elapsedMs,
-          });
-          setOcrConf(pyData.confidence || 0.85);
-          const bits: string[] = [];
-          if (pyData.parsedProduct) bits.push(pyData.parsedProduct);
-          if (pyData.parsedNdc) bits.push(`NDC ${pyData.parsedNdc}`);
-          if (pyData.parsedBatch) bits.push(`Batch ${pyData.parsedBatch}`);
-          setOcrStatus(
-            `PaddleOCR read in ${pyData.elapsedMs} ms${bits.length ? ` — ${bits.join(' · ')}` : ''}`
-          );
-          setOcrRunning(false);
-          void triggerLiveLookup({
-            ndc: pyData.parsedNdc || nextNdc || null,
-            barcode: finalBarcode || null,
-            productName: pyData.parsedProduct || null,
-            batch: pyData.parsedBatch || nextBatch || null,
-          });
-          return;
-        }
-      }
-    } catch {
-      /* Python backend not running — fall back cleanly to browser OCR */
-    }
-
-    // 2B. If user saved a Gemini Vision key and is online, use Gemini Vision (handles 3D/angled boxes accurately)
-    const activeKey = geminiKey.trim() || getSavedGeminiKey();
-    if (activeKey && navigator.onLine) {
-      try {
-        setOcrStatus('Reading packaging with Gemini Vision AI…');
-        const aiRes = await analyzeMedicinePhotoWithGemini(rawCanvasRef.current, activeKey);
-        if (aiRes.product) setProduct(aiRes.product);
-        if (aiRes.batch && !nextBatch) {
-          nextBatch = aiRes.batch;
-          setBatch(aiRes.batch);
-        }
-        if (aiRes.expiry && !nextExpiry) {
-          nextExpiry = aiRes.expiry;
-          setExpiry(aiRes.expiry);
-        }
-        if (aiRes.mfg) setMfg(aiRes.mfg);
-        if (aiRes.ndc && !nextNdc) {
-          nextNdc = aiRes.ndc;
-          setNdc(aiRes.ndc);
-        }
-        if (aiRes.manufacturer) setMaker(aiRes.manufacturer);
-        if (aiRes.barcodeText && !nextQr) {
-          nextQr = aiRes.barcodeText;
-          setQrInput(aiRes.barcodeText);
-        }
-
-        // If Gemini spotted a barcode box and ZXing missed full-frame, decode tight crop from Gemini's box!
-        const aiBar = aiRes.regions.find((r) => r.kind === 'barcode');
-        if (aiBar && !detectedCode) {
-          const tightHit = decodeBarcodeFromNormalizedBox(rawCanvasRef.current, aiBar.bbox);
-          if (tightHit) {
-            detectedCode = tightHit.text;
-            nextQr = tightHit.text;
-            setQrInput(tightHit.text);
-            setBarcodeFormat(tightHit.format);
-            setBarcodeStatus(`${tightHit.format} decoded from detected box: ${tightHit.text}`);
-            const ndcCands = upcToProductNdcCandidates(tightHit.text);
-            if (ndcCands[0] && !nextNdc) {
-              nextNdc = ndcCands[0];
-              setNdc(ndcCands[0]);
-            }
-          }
-        }
-
-        const mergedRegions = [...aiRes.regions];
-        for (const cr of collectedRegions) {
-          if (cr.kind === 'barcode' && !mergedRegions.some((m) => m.kind === 'barcode')) {
-            mergedRegions.push(cr);
-          }
-        }
-        setDetectedRegions(mergedRegions);
-
-        setOcrResult({
-          rawText: aiRes.rawText,
-          confidence: 0.96,
-          parsedBatch: aiRes.batch,
-          parsedExpiry: aiRes.expiry,
-          parsedMfg: aiRes.mfg,
-          parsedProduct: aiRes.product,
-          parsedNdc: aiRes.ndc,
-          parsedMaker: aiRes.manufacturer,
-          parsedSerial: null,
-          parsedGtin: aiRes.barcodeText,
-          regions: mergedRegions,
-          elapsedMs: aiRes.elapsedMs,
+      let targetCanvas = ocrSourceCanvas;
+      if (thickenDots) {
+        const procFull = document.createElement('canvas');
+        processBlisterCanvas(ocrSourceCanvas, procFull, {
+          suppressGlare,
+          thickenDotMatrix: true,
         });
-        setOcrConf(0.96);
-        setOcrStatus(
-          `AI Vision read pack in ${aiRes.elapsedMs} ms${aiRes.product ? ` — ${aiRes.product}` : ''}.`
-        );
-        setOcrRunning(false);
-        void triggerLiveLookup({
-          ndc: aiRes.ndc || nextNdc || null,
-          barcode: aiRes.barcodeText || nextQr || null,
-          productName: aiRes.product || null,
-          batch: aiRes.batch || nextBatch || null,
-        });
-        return;
-      } catch (err) {
-        setOcrStatus(`Gemini Vision fallback to offline OCR (${err instanceof Error ? err.message : 'error'})…`);
+        targetCanvas = procFull;
       }
-    }
 
-    // 2B. Pure local offline Tesseract OCR (always runs on crisp rawCanvasRef unless dot-matrix thickening requested)
-    try {
-      const sourceForOcr = thickenDots ? procCanvasRef.current : rawCanvasRef.current;
-      const res = await runCanvasOcr(sourceForOcr, setOcrStatus);
+      const res = await runCanvasOcr(targetCanvas, setOcrStatus);
       setOcrResult(res);
       setOcrConf(res.confidence);
 
@@ -588,23 +397,19 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       }
       setDetectedRegions(mergedOfflineRegions);
 
-      const alphaCount = (res.rawText.match(/[A-Za-z]/g) ?? []).length;
-      if (alphaCount < 8 && !res.parsedProduct && !res.parsedBatch) {
-        setOcrWeakHint(true);
-        setOcrStatus(
-          `Offline OCR could not read angled/3D box text (${res.elapsedMs} ms). Take a flat close-up, type the medicine/batch below, or enable AI Vision.`
-        );
-      } else {
-        const summaryBits: string[] = [];
-        if (res.parsedProduct) summaryBits.push(`Medicine: ${res.parsedProduct}`);
-        if (res.parsedNdc) summaryBits.push(`NDC ${res.parsedNdc}`);
-        if (res.parsedBatch) summaryBits.push(`Batch/Lot ${res.parsedBatch}`);
-        setOcrStatus(
-          summaryBits.length > 0
-            ? `Read in ${res.elapsedMs} ms (${Math.round(res.confidence * 100)}% conf) — ${summaryBits.join(' · ')}`
-            : `OCR finished in ${res.elapsedMs} ms (${Math.round(res.confidence * 100)}% conf) — see raw text below.`
-        );
-      }
+      const summaryBits: string[] = [];
+      if (res.parsedProduct) summaryBits.push(`Medicine: ${res.parsedProduct}`);
+      if (res.parsedNdc) summaryBits.push(`NDC ${res.parsedNdc}`);
+      if (res.parsedBatch) summaryBits.push(`Batch/Lot ${res.parsedBatch}`);
+      const timingTag =
+        res.detMs != null && res.recMs != null
+          ? `${res.elapsedMs} ms (det ${res.detMs} ms · rec ${res.recMs} ms)`
+          : `${res.elapsedMs} ms`;
+      setOcrStatus(
+        summaryBits.length > 0
+          ? `PP-OCRv4 read in ${timingTag} (${Math.round(res.confidence * 100)}% conf) — ${summaryBits.join(' · ')}`
+          : `PP-OCRv4 finished in ${timingTag} (${res.rawLines?.length ?? 0} text lines) — see raw output below.`
+      );
 
       void triggerLiveLookup({
         ndc: res.parsedNdc || nextNdc || null,
@@ -612,12 +417,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         productName: res.parsedProduct || null,
         batch: res.parsedBatch || nextBatch || null,
       });
-    } catch {
-      setOcrStatus(
-        navigator.onLine
-          ? 'OCR could not read text from this image. Try a flat close-up photo or type the details.'
-          : 'Offline and OCR language pack not yet cached — connect once to cache OCR, or type/scan QR.'
-      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bundled PP-OCRv4 worker failed.';
+      setOcrError(msg);
+      setOcrStatus('');
       void triggerLiveLookup({
         ndc: nextNdc || null,
         barcode: nextQr || null,
@@ -640,36 +443,29 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     const img = new Image();
     const url = URL.createObjectURL(blob);
     img.onload = () => {
-      const c = rawCanvasRef.current;
-      if (!c) {
-        URL.revokeObjectURL(url);
-        return;
-      }
-      // Keep up to 2200px so mobile 12MP-200MP photos stay razor sharp
-      const maxDim = Math.max(img.width, img.height, 1);
-      const scale = Math.min(1, 2200 / maxDim);
-      c.width = Math.max(160, Math.round(img.width * scale));
-      c.height = Math.max(100, Math.round(img.height * scale));
-      c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
+      const fullCanvas = fullResCanvasRef.current ?? document.createElement('canvas');
+      fullResCanvasRef.current = fullCanvas;
+      const natW = Math.max(160, img.naturalWidth || img.width);
+      const natH = Math.max(100, img.naturalHeight || img.height);
+      fullCanvas.width = natW;
+      fullCanvas.height = natH;
+      fullCanvas.getContext('2d')?.drawImage(img, 0, 0, natW, natH);
 
-      // Store high-res <= 8MB JPEG/original blob for backend OCR
-      if (blob.size <= 8 * 1024 * 1024 && scale === 1) {
-        originalImageBlobRef.current = blob;
-        setHasImageLoaded(true);
-        URL.revokeObjectURL(url);
-        void runImageAnalysis(true);
-      } else {
-        c.toBlob(
-          (hqBlob) => {
-            originalImageBlobRef.current = hqBlob;
-            setHasImageLoaded(true);
-            URL.revokeObjectURL(url);
-            void runImageAnalysis(true);
-          },
-          'image/jpeg',
-          0.96
-        );
+      const preview = rawCanvasRef.current;
+      if (preview) {
+        const previewScale = Math.min(1, 1400 / Math.max(natW, natH, 1));
+        preview.width = Math.max(160, Math.round(natW * previewScale));
+        preview.height = Math.max(100, Math.round(natH * previewScale));
+        preview.getContext('2d')?.drawImage(fullCanvas, 0, 0, preview.width, preview.height);
       }
+
+      setHasImageLoaded(true);
+      URL.revokeObjectURL(url);
+      void runImageAnalysis(true);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setOcrError('Could not decode the selected image file.');
     };
     img.src = url;
   };
@@ -679,7 +475,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     if (!file || !rawCanvasRef.current) return;
     e.target.value = '';
     setThickenDots(false);
-    originalImageBlobRef.current = null;
     resetAllInputs();
     loadImageBlobIntoPipeline(file);
   };
@@ -765,7 +560,6 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const handleSnapAndReadCamera = async () => {
     if (!videoRef.current || !rawCanvasRef.current) return;
     setThickenDots(false);
-    originalImageBlobRef.current = null;
     resetAllInputs();
 
     const v = videoRef.current;
@@ -785,10 +579,18 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       }
     }
 
-    const c = rawCanvasRef.current;
-    c.width = v.videoWidth || 1280;
-    c.height = v.videoHeight || 720;
-    c.getContext('2d')?.drawImage(v, 0, 0, c.width, c.height);
+    const vw = v.videoWidth || 1280;
+    const vh = v.videoHeight || 720;
+    const fullCanvas = fullResCanvasRef.current ?? document.createElement('canvas');
+    fullResCanvasRef.current = fullCanvas;
+    fullCanvas.width = vw;
+    fullCanvas.height = vh;
+    fullCanvas.getContext('2d')?.drawImage(v, 0, 0, vw, vh);
+
+    const preview = rawCanvasRef.current;
+    preview.width = vw;
+    preview.height = vh;
+    preview.getContext('2d')?.drawImage(fullCanvas, 0, 0, vw, vh);
     setHasImageLoaded(true);
     void runImageAnalysis(true);
   };
@@ -1127,17 +929,22 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                 </div>
               )}
 
-              {(ocrRunning || ocrStatus || barcodeStatus) && (
+              {(ocrRunning || ocrStatus || ocrError || barcodeStatus) && (
                 <div
                   className="panel-muted"
                   style={{ padding: '10px 12px', marginBottom: hasImageLoaded ? '12px' : '0', fontSize: '13px' }}
                 >
                   {ocrRunning && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--teal)', fontWeight: 600 }}>
-                      <Loader2 size={14} /> {ocrStatus || 'Running OCR…'}
+                      <Loader2 size={14} /> {ocrStatus || 'Running local PP-OCRv4…'}
                     </div>
                   )}
-                  {!ocrRunning && ocrStatus && <div style={{ color: 'var(--ink)' }}>{ocrStatus}</div>}
+                  {!ocrRunning && ocrError && (
+                    <div style={{ color: 'var(--match-fg)', fontWeight: 600 }}>
+                      OCR Error: {ocrError}
+                    </div>
+                  )}
+                  {!ocrRunning && !ocrError && ocrStatus && <div style={{ color: 'var(--ink)' }}>{ocrStatus}</div>}
                   {barcodeStatus && (
                     <div className="font-mono" style={{ fontSize: '12px', color: 'var(--teal)', marginTop: '4px' }}>
                       {barcodeStatus}
@@ -1273,52 +1080,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   >
                     <ScanText size={14} /> Re-Read Image
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setShowKeyPrompt((v) => !v)}
-                  >
-                    <Sparkles size={13} /> {geminiKey ? 'AI Vision On' : 'Enable AI Vision'}
-                  </button>
                 </div>
-
-                {(ocrWeakHint || showKeyPrompt) && (
-                  <div className="panel-muted" style={{ marginTop: '10px', padding: '10px 12px', fontSize: '12.5px' }}>
-                    <div style={{ fontWeight: 600, marginBottom: '4px' }}>
-                      <KeyRound size={13} style={{ verticalAlign: 'text-bottom', marginRight: '5px' }} />
-                      3D / Angled Box Photo Support (Optional Gemini Vision Key)
-                    </div>
-                    <p style={{ margin: '0 0 8px', color: 'var(--ink-muted)' }}>
-                      Offline browser OCR (Tesseract) cannot read perspective-tilted 3D boxes well. Paste a free Google
-                      Gemini API key (stored only in your browser) to read angled boxes instantly, or type the medicine
-                      name below.
-                    </p>
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                      <input
-                        type="password"
-                        className="input font-mono"
-                        style={{ flex: '1 1 180px', minHeight: '34px' }}
-                        placeholder="Paste Gemini API key (AIza...)"
-                        value={geminiKey}
-                        onChange={(e) => setGeminiKey(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          saveGeminiKey(geminiKey);
-                          setShowKeyPrompt(false);
-                          if (hasImageLoaded) {
-                            resetAllInputs();
-                            void runImageAnalysis(true);
-                          }
-                        }}
-                      >
-                        Save &amp; Read Photo
-                      </button>
-                    </div>
-                  </div>
-                )}
 
                 {opticalReport && (
                   <div className="font-mono" style={{ fontSize: '11.5px', color: 'var(--ink-muted)', marginTop: '8px' }}>
@@ -1385,7 +1147,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
-                        originalImageBlobRef.current = null;
+                        fullResCanvasRef.current = null;
                         resetAllInputs();
                         setHasImageLoaded(false);
                       }}

@@ -19,7 +19,6 @@ import {
 } from '../engines/cryptoSync';
 import { downloadTextFile, sanitizeCsvCell } from '../engines/storage';
 import { CaregiverTip, DeltaManifest, LedgerEntry, QuarantineRecord } from '../engines/types';
-import { getSavedGeminiKey, saveGeminiKey } from '../engines/visionAi';
 
 interface HistorySettingsScreenProps {
   logs: QuarantineRecord[];
@@ -52,8 +51,6 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
   const [verifyReport, setVerifyReport] = useState<{ valid: boolean; reason: string } | null>(null);
   const [smsInput, setSmsInput] = useState(() => encodeSmsDigest(ledger, manifest.month));
   const [bundleMsg, setBundleMsg] = useState('');
-  const [geminiKeyInput, setGeminiKeyInput] = useState(() => getSavedGeminiKey());
-  const [keySavedMsg, setKeySavedMsg] = useState('');
   const [adminTokenInput, setAdminTokenInput] = useState(() => {
     try {
       return localStorage.getItem('lmr_admin_token') ?? '';
@@ -311,35 +308,6 @@ export const HistorySettingsScreen: React.FC<HistorySettingsScreenProps> = ({
               </div>
             )}
             {bundleMsg && <div style={{ fontSize: '13px', color: 'var(--teal)', marginTop: '6px' }}>{bundleMsg}</div>}
-
-            <div style={{ marginTop: '18px', paddingTop: '14px', borderTop: '1px solid var(--border)' }}>
-              <h3 style={{ fontSize: '0.95rem', marginBottom: '6px' }}>AI Vision Key (Optional — for 3D Box Photos)</h3>
-              <p style={{ margin: '0 0 8px', fontSize: '12.5px', color: 'var(--ink-muted)' }}>
-                Offline OCR works best on flat labels. To accurately read angled 3D boxes and curved bottles when online,
-                paste a Google Gemini API key (saved only in your browser).
-              </p>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                <input
-                  type="password"
-                  className="input font-mono"
-                  style={{ flex: '1 1 200px', minHeight: '36px' }}
-                  placeholder="AIza..."
-                  value={geminiKeyInput}
-                  onChange={(e) => setGeminiKeyInput(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => {
-                    saveGeminiKey(geminiKeyInput);
-                    setKeySavedMsg(geminiKeyInput.trim() ? 'Gemini Vision key saved locally.' : 'API key cleared.');
-                  }}
-                >
-                  Save Key
-                </button>
-              </div>
-              {keySavedMsg && <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--teal)' }}>{keySavedMsg}</div>}
-            </div>
 
             <div style={{ marginTop: '18px', paddingTop: '14px', borderTop: '1px solid var(--border)' }}>
               <h3 style={{ fontSize: '0.95rem', marginBottom: '6px' }}>Admin Sync Token (Optional)</h3>

@@ -7,6 +7,7 @@ import { ingestTabularAlerts, parseMessyPdfDate, toBatchCanonical, toBatchSkelet
 import { matchAgainstLedger } from './fuzzyMatcher';
 import { parseGs1AndCompare, validateGtinCheckDigit } from './gs1Parser';
 import { upcToProductNdcCandidates } from './liveLookup';
+import { extractDbBoxesFromProbMap } from './dbPostProcess';
 import { parseMedicineStripText } from './ocrEngine';
 import { extractTextFromPdfBuffer } from './pdfIngest';
 
@@ -132,6 +133,23 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(parsed.parsedProduct).toContain('500 mg');
     expect(parsed.parsedMaker).toBe('AUSTRO LABS LIMITED');
     expect(parsed.parsedGtin).toBe('8906049912329');
+  });
+
+  it('extracts DBNet text bounding boxes and expands via unclip ratio', () => {
+    const w = 128;
+    const h = 64;
+    const map = new Float32Array(w * h);
+    for (let y = 20; y < 32; y++) {
+      for (let x = 16; x < 76; x++) {
+        map[y * w + x] = 0.92;
+      }
+    }
+    const boxes = extractDbBoxesFromProbMap(map, w, h, 1280, 640);
+    expect(boxes.length).toBe(1);
+    expect(boxes[0].x0).toBeLessThan(160);
+    expect(boxes[0].x1).toBeGreaterThan(760);
+    expect(boxes[0].y0).toBeLessThan(200);
+    expect(boxes[0].y1).toBeGreaterThan(320);
   });
 
   it('verifies Python-signed live CDSCO Ed25519 snapshot bundle via Web Crypto', async () => {

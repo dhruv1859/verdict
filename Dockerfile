@@ -23,8 +23,5 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY backend ./backend
 COPY --from=frontend-build /app/dist ./dist
 
-# Pre-warm RapidOCR ONNX models during image build so first scan is fast
-RUN python -c "from rapidocr_onnxruntime import RapidOCR; RapidOCR()"
-
 EXPOSE 8000
 CMD ["sh", "-c", "python -m uvicorn backend.server:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${LMR_WORKERS:-1}"]

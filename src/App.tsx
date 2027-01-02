@@ -57,16 +57,6 @@ export function App() {
   const [driftRows, setDriftRows] = useState<DriftRow[]>([]);
   const [caregiverTips, setCaregiverTips] = useState<CaregiverTip[]>([]);
   const [recentLatencies, setRecentLatencies] = useState<number[]>([1.4]);
-  const [backendReady, setBackendReady] = useState(false);
-
-  useEffect(() => {
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d?.ok) setBackendReady(true);
-      })
-      .catch(() => setBackendReady(false));
-  }, []);
 
   // Hydrate persisted IndexedDB / localStorage stores on mount, then pull verified live/snapshot CDSCO bundle
   useEffect(() => {
@@ -367,7 +357,7 @@ export function App() {
         </div>
 
         <div className="topbar-center-meta font-mono">
-          {activeNavTitle} · {ledger.length} recalled batches · {backendReady ? 'PaddleOCR + pdfplumber Ready' : isOnline ? 'Browser Mode' : 'Offline Mode'}
+          {activeNavTitle} · {ledger.length} recalled batches · {isOnline ? 'PP-OCRv4 Offline Ready' : 'Offline Airplane Mode'}
         </div>
 
         <div className="topbar-controls">

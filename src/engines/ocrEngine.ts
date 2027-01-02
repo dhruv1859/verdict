@@ -1,7 +1,13 @@
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import { BrowserMultiFormatReader as BrowserReader } from '@zxing/browser';
-import { createWorker, Line, PSM, Worker } from 'tesseract.js';
 import { parseMessyPdfDate } from './dateNormalizer';
+import type {
+  WorkerErrorMessage,
+  WorkerRecognizeRequest,
+  WorkerRecognizeResponse,
+  WorkerRecognizedLine,
+  WorkerStatusMessage,
+} from './paddleOcrWorker';
 
 export type ComponentKind =
   | 'product'
@@ -24,7 +30,7 @@ export interface DetectedRegion {
     h: number; // 0..1 normalized
   };
   confidence: number;
-  source: 'gemini-vision' | 'tesseract-ocr' | 'barcode-detector';
+  source: 'paddle-ocr' | 'barcode-detector';
 }
 
 export interface OcrExtractionResult {
@@ -40,27 +46,30 @@ export interface OcrExtractionResult {
   parsedGtin: string | null;
   regions: DetectedRegion[];
   elapsedMs: number;
+  modelLoadMs?: number;
+  detMs?: number;
+  recMs?: number;
+  rawLines?: WorkerRecognizedLine[];
 }
 
-let tesseractWorkerPromise: Promise<Worker> | null = null;
+let ocrWorker: Worker | null = null;
+let ocrModelsLoaded = false;
+let nextRequestId = 1;
 
-async function getOcrWorker(onStatus?: (msg: string) => void): Promise<Worker> {
-  if (!tesseractWorkerPromise) {
-    onStatus?.('Loading offline OCR engine (first run caches language data)…');
-    tesseractWorkerPromise = createWorker('eng', 1, {
-      logger: (m) => {
-        if (m.status === 'recognizing text') {
-          onStatus?.(`Reading label text… ${Math.round((m.progress ?? 0) * 100)}%`);
-        } else if (m.status) {
-          onStatus?.(`${m.status}…`);
-        }
-      },
-    }).catch((err) => {
-      tesseractWorkerPromise = null;
-      throw err;
-    });
+function getOrCreatePaddleWorker(): Worker {
+  if (!ocrWorker) {
+    ocrWorker = new Worker(new URL('./paddleOcrWorker.ts', import.meta.url), { type: 'module' });
+    ocrModelsLoaded = false;
   }
-  return tesseractWorkerPromise;
+  return ocrWorker;
+}
+
+function resetPaddleWorker(): void {
+  if (ocrWorker) {
+    ocrWorker.terminate();
+    ocrWorker = null;
+  }
+  ocrModelsLoaded = false;
 }
 
 const BOILERPLATE_LINE_RE =
@@ -244,8 +253,8 @@ export function parseMedicineStripText(rawText: string): {
   };
 }
 
-function buildRegionsFromOcrLines(
-  ocrLines: Line[],
+function buildRegionsFromWorkerLines(
+  ocrLines: WorkerRecognizedLine[],
   imgW: number,
   imgH: number,
   parsed: ReturnType<typeof parseMedicineStripText>
@@ -254,11 +263,11 @@ function buildRegionsFromOcrLines(
   const regions: DetectedRegion[] = [];
   const seenKinds = new Set<string>();
 
-  const toNorm = (b: Line['bbox']) => ({
-    x: Math.max(0, b.x0 / imgW),
-    y: Math.max(0, b.y0 / imgH),
-    w: Math.min(1, Math.max(0.02, (b.x1 - b.x0) / imgW)),
-    h: Math.min(1, Math.max(0.02, (b.y1 - b.y0) / imgH)),
+  const toNorm = (ln: WorkerRecognizedLine) => ({
+    x: Math.max(0, ln.x0 / imgW),
+    y: Math.max(0, ln.y0 / imgH),
+    w: Math.min(1, Math.max(0.02, (ln.x1 - ln.x0) / imgW)),
+    h: Math.min(1, Math.max(0.02, (ln.y1 - ln.y0) / imgH)),
   });
 
   const matchTokens = (target: string | null) =>
@@ -285,9 +294,9 @@ function buildRegionsFromOcrLines(
           kind: 'product',
           label: 'Medicine Name',
           text: parsed.parsedProduct,
-          bbox: toNorm(ln.bbox),
-          confidence: Math.round(ln.confidence) / 100,
-          source: 'tesseract-ocr',
+          bbox: toNorm(ln),
+          confidence: ln.confidence,
+          source: 'paddle-ocr',
         });
         continue;
       }
@@ -300,9 +309,9 @@ function buildRegionsFromOcrLines(
         kind: 'batch',
         label: 'Batch / Lot',
         text: parsed.parsedBatch,
-        bbox: toNorm(ln.bbox),
-        confidence: Math.round(ln.confidence) / 100,
-        source: 'tesseract-ocr',
+        bbox: toNorm(ln),
+        confidence: ln.confidence,
+        source: 'paddle-ocr',
       });
       continue;
     }
@@ -314,9 +323,9 @@ function buildRegionsFromOcrLines(
         kind: 'ndc',
         label: 'NDC Code',
         text: parsed.parsedNdc,
-        bbox: toNorm(ln.bbox),
-        confidence: Math.round(ln.confidence) / 100,
-        source: 'tesseract-ocr',
+        bbox: toNorm(ln),
+        confidence: ln.confidence,
+        source: 'paddle-ocr',
       });
       continue;
     }
@@ -328,9 +337,9 @@ function buildRegionsFromOcrLines(
         kind: 'expiry',
         label: 'Expiry Date',
         text: parsed.parsedExpiry,
-        bbox: toNorm(ln.bbox),
-        confidence: Math.round(ln.confidence) / 100,
-        source: 'tesseract-ocr',
+        bbox: toNorm(ln),
+        confidence: ln.confidence,
+        source: 'paddle-ocr',
       });
       continue;
     }
@@ -342,9 +351,9 @@ function buildRegionsFromOcrLines(
         kind: 'maker',
         label: 'Manufacturer',
         text: parsed.parsedMaker,
-        bbox: toNorm(ln.bbox),
-        confidence: Math.round(ln.confidence) / 100,
-        source: 'tesseract-ocr',
+        bbox: toNorm(ln),
+        confidence: ln.confidence,
+        source: 'paddle-ocr',
       });
       continue;
     }
@@ -356,9 +365,9 @@ function buildRegionsFromOcrLines(
         kind: 'barcode',
         label: 'Barcode Digits',
         text: parsed.parsedGtin,
-        bbox: toNorm(ln.bbox),
-        confidence: Math.round(ln.confidence) / 100,
-        source: 'tesseract-ocr',
+        bbox: toNorm(ln),
+        confidence: ln.confidence,
+        source: 'paddle-ocr',
       });
     }
   }
@@ -366,96 +375,101 @@ function buildRegionsFromOcrLines(
   return regions;
 }
 
-function buildOcrCanvas(source: HTMLCanvasElement): HTMLCanvasElement {
-  const minWidth = 1100;
-  const scale = source.width < minWidth ? Math.min(3, minWidth / Math.max(1, source.width)) : 1;
-  const w = Math.round(source.width * scale);
-  const h = Math.round(source.height * scale);
-
-  const out = document.createElement('canvas');
-  out.width = w;
-  out.height = h;
-  const ctx = out.getContext('2d');
-  if (!ctx) return source;
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, 0, 0, w, h);
-
-  const img = ctx.getImageData(0, 0, w, h);
-  const d = img.data;
-  let minL = 255;
-  let maxL = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    const l = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-    if (l < minL) minL = l;
-    if (l > maxL) maxL = l;
-  }
-  const spread = Math.max(1, maxL - minL);
-  for (let i = 0; i < d.length; i += 4) {
-    const l = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-    const stretched = Math.min(255, Math.max(0, Math.round(((l - minL) / spread) * 255)));
-    d[i] = stretched;
-    d[i + 1] = stretched;
-    d[i + 2] = stretched;
-  }
-  ctx.putImageData(img, 0, 0);
-  return out;
-}
-
 /**
- * Runs multi-pass on-device Tesseract OCR returning both parsed fields and line bounding boxes.
+ * Runs local bundled PaddleOCR PP-OCRv4 ONNX models via onnxruntime-web inside a Web Worker.
+ * Receives full-resolution canvas pixels directly (never the CSS on-screen preview).
  */
 export async function runCanvasOcr(
   canvas: HTMLCanvasElement,
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  timeoutMs?: number
 ): Promise<OcrExtractionResult> {
-  const t0 = performance.now();
-  const worker = await getOcrWorker(onStatus);
-  const ocrCanvas = buildOcrCanvas(canvas);
-
-  onStatus?.('Reading label text (pass 1)…');
-  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
-  const pass1 = await worker.recognize(ocrCanvas, {}, { text: true, blocks: true });
-  const text1 = (pass1.data.text ?? '').trim();
-  const words1 = (text1.match(/[A-Za-z]{3,}/g) ?? []).length;
-  let bestText = text1;
-  let bestConf = words1 > 0 ? pass1.data.confidence ?? 0 : 0;
-  let bestBlocks = pass1.data.blocks ?? [];
-
-  if (words1 < 5 || bestConf < 58) {
-    onStatus?.('Trying sparse-text pass for angled/foil label…');
-    await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
-    const pass2 = await worker.recognize(ocrCanvas, {}, { text: true, blocks: true });
-    const text2 = (pass2.data.text ?? '').trim();
-    const words2 = (text2.match(/[A-Za-z]{3,}/g) ?? []).length;
-    if (words2 > words1 || (words2 > 0 && (pass2.data.confidence ?? 0) > bestConf)) {
-      bestText = text1 && text2 ? `${text2}\n${text1}` : text2 || text1;
-      bestConf = Math.max(bestConf, pass2.data.confidence ?? 0);
-      bestBlocks = [...(pass2.data.blocks ?? []), ...bestBlocks];
-    }
-    await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+  const ctx = canvas.getContext('2d');
+  if (!ctx || canvas.width === 0 || canvas.height === 0) {
+    throw new Error('No image loaded for OCR.');
   }
 
-  const allLines: Line[] = [];
-  for (const blk of bestBlocks) {
-    for (const para of blk.paragraphs ?? []) {
-      for (const ln of para.lines ?? []) {
-        allLines.push(ln);
+  const width = canvas.width;
+  const height = canvas.height;
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const rgbaBuffer = imageData.data.buffer.slice(0);
+  const worker = getOrCreatePaddleWorker();
+  const reqId = nextRequestId++;
+  const limitMs = timeoutMs ?? (ocrModelsLoaded ? 30_000 : 55_000);
+
+  const workerResult = await new Promise<WorkerRecognizeResponse>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetPaddleWorker();
+      reject(new Error(`PaddleOCR timed out after ${Math.round(limitMs / 1000)}s.`));
+    }, limitMs);
+
+    const onMessage = (ev: MessageEvent<WorkerRecognizeResponse | WorkerStatusMessage | WorkerErrorMessage>) => {
+      const m = ev.data;
+      if (!m || m.id !== reqId) return;
+      if (m.type === 'status') {
+        onStatus?.(m.message);
+        return;
       }
-    }
-  }
+      if (m.type === 'error') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(m.message));
+        return;
+      }
+      if (m.type === 'result') {
+        if (settled) return;
+        settled = true;
+        ocrModelsLoaded = true;
+        cleanup();
+        resolve(m);
+      }
+    };
 
-  const confidence = bestText ? Math.max(0.1, Math.min(1, bestConf / 100)) : 0;
-  const parsed = parseMedicineStripText(bestText);
-  const regions = buildRegionsFromOcrLines(allLines, ocrCanvas.width, ocrCanvas.height, parsed);
+    const onError = (err: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetPaddleWorker();
+      reject(new Error(err.message || 'PaddleOCR worker crashed.'));
+    };
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+
+    const req: WorkerRecognizeRequest = {
+      id: reqId,
+      type: 'recognize',
+      width,
+      height,
+      rgbaBuffer,
+    };
+    worker.postMessage(req, [rgbaBuffer]);
+  });
+
+  const parsed = parseMedicineStripText(workerResult.rawText);
+  const regions = buildRegionsFromWorkerLines(workerResult.lines, width, height, parsed);
 
   return {
-    rawText: bestText,
-    confidence: Number(confidence.toFixed(2)),
+    rawText: workerResult.rawText,
+    confidence: workerResult.confidence,
     ...parsed,
     regions,
-    elapsedMs: Math.round(performance.now() - t0),
+    elapsedMs: workerResult.totalMs,
+    modelLoadMs: workerResult.modelLoadMs,
+    detMs: workerResult.detMs,
+    recMs: workerResult.recMs,
+    rawLines: workerResult.lines,
   };
 }
 
