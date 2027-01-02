@@ -27,6 +27,7 @@ import {
   ComponentKind,
   decodeBarcodeFromCanvas,
   DetectedRegion,
+  findAmbiguousBatchPositions,
   getZxingReader,
   OcrExtractionResult,
   runCanvasOcr,
@@ -102,6 +103,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   const [qrInput, setQrInput] = useState('');
   const [barcodeFormat, setBarcodeFormat] = useState('');
   const [ocrConf, setOcrConf] = useState(0.92);
+  const [batchNeedsConfirm, setBatchNeedsConfirm] = useState(false);
+  const [batchConfirmReason, setBatchConfirmReason] = useState('');
 
   // Camera, Optical & Real OCR state
   const fullResCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -218,6 +221,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
 
   const resetAllInputs = () => {
     setBatch('');
+    setBatchNeedsConfirm(false);
+    setBatchConfirmReason('');
     setProduct('');
     setGenericName('');
     setExpiry('');
@@ -309,6 +314,23 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
       if (res.parsedBatch && !nextBatch) {
         nextBatch = res.parsedBatch;
         setBatch(res.parsedBatch);
+        const batchLineConf = res.parsedBatchConfidence ?? res.confidence;
+        const amb = res.ambiguousBatchChars ?? [];
+        const lowConf = batchLineConf < 0.91;
+        if (lowConf || amb.length > 0) {
+          setBatchNeedsConfirm(true);
+          const reasons: string[] = [];
+          if (lowConf) reasons.push(`low OCR confidence (${Math.round(batchLineConf * 100)}%)`);
+          if (amb.length > 0) {
+            reasons.push(
+              `ambiguous chars (${amb.map((a) => `${a.char}↔${a.alternatives.join('/')}`).slice(0, 4).join(', ')})`
+            );
+          }
+          setBatchConfirmReason(`Detected ${reasons.join(' + ')} — verify or correct against the foil strip before viewing verdict.`);
+        } else {
+          setBatchNeedsConfirm(false);
+          setBatchConfirmReason('');
+        }
       }
       if (res.parsedExpiry && !nextExpiry) {
         nextExpiry = res.parsedExpiry;
@@ -1113,7 +1135,13 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                   <input
                     className="input font-mono"
                     value={batch}
-                    onChange={(e) => setBatch(e.target.value)}
+                    onChange={(e) => {
+                      setBatch(e.target.value);
+                      if (!e.target.value.trim()) {
+                        setBatchNeedsConfirm(false);
+                        setBatchConfirmReason('');
+                      }
+                    }}
                     placeholder="e.g. MT-25D55 or LOT"
                   />
                 </label>
@@ -1243,6 +1271,59 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                         Flip the strip/box to the crimped edge or printed batch stamp and rescan, or enter the Batch / Lot
                         number on the left.
                       </p>
+                    </div>
+                  </div>
+                ) : batchNeedsConfirm && effectiveBatch && result.forensicFlags.length === 0 ? (
+                  <div className="verdict-box is-near">
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                      <span className="verdict-pill verdict-near">
+                        CONFIRM BATCH BEFORE VERDICT
+                      </span>
+                      <span className="font-mono" style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                        OCR Hold · User Verification Required
+                      </span>
+                    </div>
+
+                    <p style={{ margin: '0 0 10px', fontSize: '13.5px' }}>
+                      <strong>Read Batch:</strong> <span className="font-mono">{effectiveBatch}</span>
+                    </p>
+                    <p style={{ margin: '0 0 10px', fontSize: '13px', color: 'var(--ink-muted)' }}>
+                      {batchConfirmReason || 'Confirm each character against the foil stamp before showing a verdict.'}
+                    </p>
+
+                    {findAmbiguousBatchPositions(effectiveBatch).length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
+                        {findAmbiguousBatchPositions(effectiveBatch).slice(0, 6).map((item) =>
+                          item.alternatives.map((alt) => (
+                            <button
+                              key={`${item.index}-${alt}`}
+                              type="button"
+                              className="btn btn-sm font-mono"
+                              style={{ minHeight: '28px', padding: '2px 8px', fontSize: '11.5px' }}
+                              onClick={() => {
+                                const chars = effectiveBatch.split('');
+                                chars[item.index] = alt;
+                                setBatch(chars.join(''));
+                              }}
+                            >
+                              Pos {item.index + 1}: {item.char} → {alt}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-touch"
+                        onClick={() => {
+                          setBatchNeedsConfirm(false);
+                          setBatchConfirmReason('');
+                        }}
+                      >
+                        <CheckCircle2 size={15} /> Confirm Batch "{effectiveBatch}" &amp; Check Verdict
+                      </button>
                     </div>
                   </div>
                 ) : (

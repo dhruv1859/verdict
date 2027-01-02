@@ -34,10 +34,18 @@ export interface DetectedRegion {
   source: 'paddle-ocr' | 'barcode-detector';
 }
 
+export interface AmbiguousBatchChar {
+  index: number;
+  char: string;
+  alternatives: string[];
+}
+
 export interface OcrExtractionResult {
   rawText: string;
   confidence: number; // 0..1
   parsedBatch: string | null;
+  parsedBatchConfidence: number | null;
+  ambiguousBatchChars: AmbiguousBatchChar[];
   parsedExpiry: string | null;
   parsedMfg: string | null;
   parsedBrand: string | null;
@@ -53,6 +61,36 @@ export interface OcrExtractionResult {
   recMs?: number;
   rawLines?: WorkerRecognizedLine[];
   channelSummary?: Record<FoilChannelKind, ChannelAggregateStats>;
+}
+
+const AMBIGUOUS_CHAR_ALTS: Record<string, string[]> = {
+  '0': ['O', 'D'],
+  O: ['0', 'D'],
+  D: ['0', 'O'],
+  '1': ['I', 'L'],
+  I: ['1', 'L'],
+  L: ['1', 'I'],
+  '8': ['B'],
+  B: ['8'],
+  '5': ['S'],
+  S: ['5'],
+  '2': ['Z'],
+  Z: ['2'],
+  '6': ['G'],
+  G: ['6'],
+};
+
+export function findAmbiguousBatchPositions(batch: string): AmbiguousBatchChar[] {
+  const out: AmbiguousBatchChar[] = [];
+  const upper = batch.trim().toUpperCase();
+  for (let i = 0; i < upper.length; i++) {
+    const ch = upper[i];
+    const alts = AMBIGUOUS_CHAR_ALTS[ch];
+    if (alts) {
+      out.push({ index: i, char: ch, alternatives: alts });
+    }
+  }
+  return out;
 }
 
 let ocrWorker: Worker | null = null;
@@ -265,9 +303,20 @@ export function parseMedicineStripText(
 
   const batchLabelRe =
     /(?:B\.?\s*N[O0]1?\.?|BATCH\s*(?:NO\.?|#)?|LOT\s*(?:NO\.?|#)?)\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9_\-\/]{2,20})/i;
+  const licencePatternRe = /^[A-Z]{1,4}\/\d{2,6}\/\d{2,4}$/i;
   const bMatch = normalized.match(batchLabelRe);
-  if (bMatch?.[1] && !/^(EXP|MFG|DATE|NO|LIC)$/i.test(bMatch[1])) {
-    parsedBatch = bMatch[1].toUpperCase().replace(/[^A-Z0-9_\-\/]/g, '');
+  if (
+    bMatch?.[1] &&
+    !/^(EXP|MFG|DATE|NO|LIC)$/i.test(bMatch[1]) &&
+    !licencePatternRe.test(bMatch[1].trim())
+  ) {
+    let rawBatch = bMatch[1].toUpperCase().replace(/[^A-Z0-9_\-\/]/g, '');
+    // Dot-matrix colons after "B.No." are often misread as a leading '0' or '1' before a letter-hyphen prefix (e.g. "B.N0 0MT-25055")
+    const colonArtifactMatch = rawBatch.match(/^[01]([A-Z]{2,}-[A-Z0-9]{2,})$/);
+    if (colonArtifactMatch) {
+      rawBatch = colonArtifactMatch[1];
+    }
+    parsedBatch = rawBatch;
   }
 
   const expRe =
@@ -317,14 +366,17 @@ export function parseMedicineStripText(
 
   for (const line of lines) {
     if (BOILERPLATE_LINE_RE.test(line)) continue;
-    if (/(?:B\.?\s*N[O0]|BATCH|LOT|EXP|MFG|MFD|GTIN|SER|SERIAL|LIC\.?\s*NO|M\.R\.P|MRP)\s*[:#.]?/i.test(line)) {
+    if (/(?:B\.?\s*N[O0]|BATCH|LOT|EXP|MFG|MFD|GTIN|SER|SERIAL|LIC\.?\s*NO|M\.?\s*L\.?\s*NO|M\.R\.P|MRP)\s*[:#.]?/i.test(line)) {
       continue;
     }
+    if (licencePatternRe.test(line.replace(/\s+/g, ''))) continue;
     if (suffixCompanyRe.test(line)) continue;
 
     const clean = line.replace(/\s+/g, ' ').trim();
     const alphaCount = (clean.match(/[A-Za-z]/g) ?? []).length;
+    const digitCount = (clean.match(/\d/g) ?? []).length;
     if (alphaCount < 4) continue;
+    if (!clean.includes(' ') && !clean.includes('-') && clean.length >= 12 && digitCount >= 3) continue;
 
     const isCompositionSubLine = /\b(contains|eq\.?\s*to|equivalent|colour|lake\s+of|titanium\s+dioxide|excipients\s+q\.?s)\b/i.test(
       clean
@@ -597,11 +649,17 @@ export async function runCanvasOcr(
 
   const parsed = parseMedicineStripText(workerResult.rawText, workerResult.lines);
   const regions = buildRegionsFromWorkerLines(workerResult.lines, width, height, parsed);
+  const batchRegion = regions.find((r) => r.kind === 'batch');
+  const parsedBatchConfidence =
+    parsed.parsedBatch && batchRegion ? batchRegion.confidence : parsed.parsedBatch ? workerResult.confidence : null;
+  const ambiguousBatchChars = parsed.parsedBatch ? findAmbiguousBatchPositions(parsed.parsedBatch) : [];
 
   return {
     rawText: workerResult.rawText,
     confidence: workerResult.confidence,
     ...parsed,
+    parsedBatchConfidence,
+    ambiguousBatchChars,
     regions,
     elapsedMs: workerResult.totalMs,
     modelLoadMs: workerResult.modelLoadMs,

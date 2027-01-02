@@ -16,7 +16,7 @@ import {
   toGreyscaleRgba,
   toPurpleInkBoostRgba,
 } from './foilPreprocess';
-import { parseMedicineStripText } from './ocrEngine';
+import { findAmbiguousBatchPositions, parseMedicineStripText } from './ocrEngine';
 import { extractTextFromPdfBuffer } from './pdfIngest';
 
 describe('Date normalizer & PDF tabular importer', () => {
@@ -143,6 +143,25 @@ describe('Cryptographic delta manifest & SMS digest', () => {
     expect(parsed.parsedBatch).toBe('TAZ9981');
     expect(parsed.parsedMfg).toBe('06/2026');
     expect(parsed.parsedExpiry).toBe('05/2028');
+  });
+
+  it('never extracts licence numbers (M/743/2016) or unlabelled tracking IDs as batch or brand', () => {
+    const label = `TELMIKIND-40\nTelmisartan Tablets IP\nManufactured in India by:\nMankind Pharma Ltd\nMfg. Lic. No.: M/743/2016\nMKB5TFOIANE660501\n8904103316285`;
+    const parsed = parseMedicineStripText(label);
+    expect(parsed.parsedBrand).toBe('TELMIKIND-40');
+    expect(parsed.parsedGeneric).toContain('Telmisartan');
+    expect(parsed.parsedMaker).toBe('Mankind Pharma Ltd');
+    expect(parsed.parsedBatch).toBeNull();
+    expect(parsed.parsedMfg).toBeNull();
+    expect(parsed.parsedExpiry).toBeNull();
+    expect(parsed.parsedGtin).toBe('8904103316285');
+  });
+
+  it('flags ambiguous batch characters (0/O/D, 1/I, 8/B, 5/S) and strips dot-matrix colon artifacts', () => {
+    expect(parseMedicineStripText('B.N0 0MT-25055').parsedBatch).toBe('MT-25055');
+    const amb = findAmbiguousBatchPositions('MT-25055');
+    expect(amb.some((a) => a.char === '0' && a.alternatives.includes('D'))).toBe(true);
+    expect(amb.some((a) => a.char === '5' && a.alternatives.includes('S'))).toBe(true);
   });
 
   it('matches batch, product, and manufacturer together against NSQ-listed entries', () => {

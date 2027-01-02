@@ -198,17 +198,70 @@ function stretchScalarToRgba(scores: Float32Array, width: number, height: number
 }
 
 /**
- * Contrast-stretched greyscale version of an RGBA region or frame.
+ * Glare-resistant local contrast greyscale using a 2D integral-image background estimator.
+ * Preserves dark dot-matrix strokes even under bright diagonal foil glare (e.g. washed-out digits/letters).
  */
 export function toGreyscaleRgba(src: RgbaImage): RgbaImage {
-  const n = src.width * src.height;
+  const { width: w, height: h, data: d } = src;
+  const n = w * h;
   const lum = new Float32Array(n);
-  const d = src.data;
+  let minL = 255;
+  let maxL = 0;
+
   for (let i = 0; i < n; i++) {
     const p = i * 4;
-    lum[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    const v = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    lum[i] = v;
+    if (v < minL) minL = v;
+    if (v > maxL) maxL = v;
   }
-  return stretchScalarToRgba(lum, src.width, src.height, false);
+
+  // Fast 2D prefix sum for O(1) local window mean background estimation
+  const stride = w + 1;
+  const integ = new Float64Array(stride * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = y * w;
+    const iCur = (y + 1) * stride;
+    const iPrev = y * stride;
+    for (let x = 0; x < w; x++) {
+      rowSum += lum[rowOff + x];
+      integ[iCur + x + 1] = integ[iPrev + x + 1] + rowSum;
+    }
+  }
+
+  const rad = Math.max(5, Math.min(10, Math.round(Math.min(w, h) * 0.2)));
+  const out = new Uint8ClampedArray(w * h * 4);
+
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad);
+    const y1 = Math.min(h - 1, y + rad);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad);
+      const x1 = Math.min(w - 1, x + rad);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum =
+        integ[(y1 + 1) * stride + (x1 + 1)] -
+        integ[y0 * stride + (x1 + 1)] -
+        integ[(y1 + 1) * stride + x0] +
+        integ[y0 * stride + x0];
+      const localMean = sum / Math.max(1, area);
+      const px = lum[y * w + x];
+      const localDark = Math.max(0, localMean - px);
+      // Combine local anti-glare contrast with global ink darkness so bold letters stay solid and glared dot-matrix digits hit full ink
+      const localInk = (localDark / 36) * 255;
+      const globalInk = (Math.max(0, 165 - px) / 115) * 255;
+      const inkVal = Math.min(255, Math.round(Math.max(localInk, globalInk)));
+      const v = 255 - inkVal;
+      const p = (y * w + x) * 4;
+      out[p] = v;
+      out[p + 1] = v;
+      out[p + 2] = v;
+      out[p + 3] = 255;
+    }
+  }
+
+  return { data: out, width: w, height: h };
 }
 
 /**
@@ -301,7 +354,10 @@ export function scoreOcrCandidate(text: string, confidence: number): number {
   const alnumCount = (trimmed.match(/[A-Za-z0-9]/g) ?? []).length;
   if (alnumCount === 0) return confidence * 0.1;
   const weirdCount = (trimmed.match(/[^A-Za-z0-9\s.,:/+\-()%]/g) ?? []).length;
-  const lenBonus = Math.min(1.0, alnumCount / 5);
+  const shortLen = Math.min(1.0, alnumCount / 5);
+  const extraLen = Math.min(1.0, Math.max(0, alnumCount - 5) / 12);
   const labelBonus = /(?:B\.?\s*N|BATCH|LOT|MFG|EXP|\d{2}\/\d{4})/i.test(trimmed) ? 0.22 : 0;
-  return confidence * (0.55 + 0.45 * lenBonus) + labelBonus - weirdCount * 0.08;
+  // Favor clean label punctuation/spacing (e.g. "B.N0: MT-25055") over merged colon artifacts ("B.NO1MT-5055")
+  const cleanLabelSepBonus = /(?:B\.?\s*N[O0]|BATCH|LOT|MFG|EXP)\s*[:\-]\s*[A-Z0-9]/i.test(trimmed) ? 0.05 : 0;
+  return confidence * (0.5 + 0.38 * shortLen + 0.12 * extraLen) + labelBonus + cleanLabelSepBonus - weirdCount * 0.08;
 }
